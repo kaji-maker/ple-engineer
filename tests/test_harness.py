@@ -1,0 +1,873 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline unit and end-to-end WebSocket protocol tests for `ple-engineer`."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+import io
+import json
+import os
+import pathlib
+import socket
+import sys
+import types
+from typing import Any
+
+from PIL import Image
+import pymupdf
+import pytest
+import websockets
+
+HARNESS_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(HARNESS_ROOT) not in sys.path:
+  sys.path.insert(0, str(HARNESS_ROOT))
+
+import taskbridge  # noqa: E402
+from harness import agent, config, context, llm, mcp, media, tools  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Fakes
+# ---------------------------------------------------------------------------
+class FakeSession:
+  """In-memory stand-in for `taskbridge.Session` backed by a `tmp_path`."""
+
+  def __init__(
+      self,
+      root: pathlib.Path,
+      *,
+      instruction: str = "Solve task.",
+      agent_timeout_sec: float | None = 3600.0,
+      mcp_servers: list[dict[str, Any]] | None = None,
+  ):
+    self.root = root
+    self.workdir = str(root)
+    self.instruction = instruction
+    self.limits = {
+        "agent_timeout_sec": agent_timeout_sec,
+        "exec_timeout_sec": 600,
+    }
+    self.mcp_servers = mcp_servers or []
+    self._left = agent_timeout_sec
+    self.final_message = ""
+    self.logs: list[str] = []
+    self.usage_records: list[dict[str, Any]] = []
+    self.http_handler: Any = None
+
+  def time_left(self) -> float | None:
+    return self._left
+
+  async def log(self, text: str) -> None:
+    self.logs.append(text)
+
+  async def usage(
+      self,
+      model: str,
+      input_tokens: int = 0,
+      output_tokens: int = 0,
+      cache_read_tokens: int = 0,
+  ) -> None:
+    self.usage_records.append({
+        "model": model,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+    })
+
+  async def read_file(self, path: str) -> bytes:
+    p = pathlib.Path(path)
+    if not p.is_absolute():
+      p = self.root / p
+    if not p.exists():
+      raise taskbridge.TaskError(f"missing file: {path}")
+    return p.read_bytes()
+
+  async def write_file(
+      self, path: str, data: bytes | str, append: bool = False
+  ) -> int:
+    p = pathlib.Path(path)
+    if not p.is_absolute():
+      p = self.root / p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    raw = data.encode() if isinstance(data, str) else bytes(data)
+    if append and p.exists():
+      raw = p.read_bytes() + raw
+    p.write_bytes(raw)
+    return len(raw)
+
+  async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+    proc = await asyncio.create_subprocess_shell(
+        command,
+        cwd=str(self.root),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    out = stdout.decode("utf-8", "replace")
+    return {
+        "exit_code": proc.returncode or 0,
+        "output": out[:100_000],
+        "truncated": len(out) > 100_000,
+        "timed_out": False,
+    }
+
+  async def http(
+      self,
+      url: str,
+      method: str = "POST",
+      headers: dict[str, str] | None = None,
+      body: bytes = b"",
+      timeout_sec: int = 120,
+  ) -> dict[str, Any]:
+    if self.http_handler is None:
+      raise taskbridge.TaskError("no fake http handler")
+    return await self.http_handler(url, method, headers or {}, body)
+
+
+def make_png_bytes(width: int = 200, height: int = 120, color=(20, 90, 200)) -> bytes:
+  img = Image.new("RGB", (width, height), color)
+  buf = io.BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
+
+
+def make_pdf_bytes(pages: list[str]) -> bytes:
+  doc = pymupdf.open()
+  for text in pages:
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 100), text, fontsize=14)
+  data = doc.tobytes()
+  doc.close()
+  return data
+
+
+# ---------------------------------------------------------------------------
+# 1. Config & Routing Tests
+# ---------------------------------------------------------------------------
+def test_config_provider_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setenv("MODEL_NAME", "claude-opus-5-5")
+  monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://localhost:4000")
+  monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+  cfg = config.HarnessConfig.from_env()
+  assert cfg.provider == "anthropic"
+
+  monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+  cfg_oai = config.HarnessConfig.from_env()
+  assert cfg_oai.provider == "openai"
+  assert cfg_oai.openai_effort == "max"
+
+  monkeypatch.setenv("MODEL_NAME", "gemini-4-argon")
+  cfg_gem = config.HarnessConfig.from_env()
+  assert cfg_gem.provider == "openai"
+  assert cfg_gem.openai_effort == "high"
+
+  monkeypatch.setenv("MODEL_NAME", "llama-4-maverick")
+  cfg_llama = config.HarnessConfig.from_env()
+  assert cfg_llama.openai_effort is None
+
+
+# ---------------------------------------------------------------------------
+# 2. Anthropic Backend: Prompt Caching, Thinking Preservation & Multimodal
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_anthropic_backend_caching_thinking_and_images(
+    tmp_path: pathlib.Path,
+) -> None:
+  captured_calls: list[dict[str, Any]] = []
+
+  @dataclass
+  class FakeBlock:
+    payload: dict[str, Any]
+    def model_dump(self, exclude_none: bool = True) -> dict[str, Any]:
+      return dict(self.payload)
+
+  class FakeAnthropicStream:
+    def __init__(self, msg: Any):
+      self._msg = msg
+    async def __aenter__(self) -> "FakeAnthropicStream":
+      return self
+    async def __aexit__(self, *args: Any) -> None:
+      return None
+    def __aiter__(self):
+      async def gen():
+        yield types.SimpleNamespace(
+            type="content_block_delta",
+            delta=types.SimpleNamespace(type="text_delta", text="working"),
+        )
+      return gen()
+    async def get_final_message(self) -> Any:
+      return self._msg
+
+  class FakeAnthropicClient:
+    def __init__(self, responses: list[Any]):
+      self._responses = iter(responses)
+      self.messages = self
+
+    def stream(self, **kwargs: Any) -> FakeAnthropicStream:
+      captured_calls.append(kwargs)
+      return FakeAnthropicStream(next(self._responses))
+
+  turn1_msg = types.SimpleNamespace(
+      content=[
+          FakeBlock({"type": "thinking", "thinking": "check beam", "signature": "sig_abc"}),
+          FakeBlock({"type": "thinking", "thinking": "unsigned drop me"}),
+          FakeBlock({"type": "redacted_thinking", "data": "opaque_blob"}),
+          FakeBlock({"type": "text", "text": "Inspecting drawing."}),
+          FakeBlock({"type": "tool_use", "id": "tu_1", "name": "view_image", "input": {"path": "plan.png"}}),
+      ],
+      stop_reason="tool_use",
+      usage=types.SimpleNamespace(
+          input_tokens=100,
+          output_tokens=50,
+          cache_read_input_tokens=400,
+          cache_creation_input_tokens=50,
+      ),
+  )
+  turn2_msg = types.SimpleNamespace(
+      content=[FakeBlock({"type": "text", "text": "Done checking drawing."})],
+      stop_reason="end_turn",
+      usage=types.SimpleNamespace(
+          input_tokens=20,
+          output_tokens=30,
+          cache_read_input_tokens=600,
+          cache_creation_input_tokens=0,
+      ),
+  )
+
+  cfg = config.HarnessConfig(
+      model_name="claude-opus-5-5",
+      model_api="google-cloud/claude-opus-5-5",
+      provider="anthropic",
+      openai_base_url="http://proxy/v1",
+      openai_api_key="test",
+      anthropic_base_url="http://proxy",
+      anthropic_api_key="test",
+      reasoning_effort_override=None,
+      openai_effort="max",
+      max_output_tokens=32000,
+      compact_at_tokens=150000,
+      enable_verifier=False,
+      max_verify_rounds=0,
+      min_verify_turns=4,
+      finish_margin_sec=180,
+      direct_mcp_max_tools=30,
+      direct_mcp_max_chars=15000,
+      tool_result_chars=28000,
+      keep_recent_results=10,
+      keep_recent_image_turns=4,
+      max_concurrent_tools=6,
+      request_timeout_sec=1800.0,
+      use_responses_api=False,
+  )
+  fake_client = FakeAnthropicClient([turn1_msg, turn2_msg])
+  client = llm.LLMClient(cfg, anthropic_client=fake_client)
+  session = FakeSession(tmp_path)
+
+  png_b64 = base64.b64encode(make_png_bytes()).decode()
+  schemas = [{"name": "view_image", "description": "View image", "parameters": {"type": "object", "properties": {}}}]
+  history: list[dict[str, Any]] = [{"role": "user", "content": "Review plan.png"}]
+
+  reply1 = await client.complete(
+      system_prompt="System prompt",
+      messages=history,
+      tools=schemas,
+      session=session,
+  )
+  assert reply1.input_tokens == 550
+  assert reply1.cache_read_tokens == 400
+  assert len(reply1.anthropic_blocks or []) == 4  # unsigned thinking dropped!
+
+  history.append(reply1.to_message())
+  history.append({
+      "role": "tool_results",
+      "results": [{
+          "tool_call_id": "tu_1",
+          "name": "view_image",
+          "content": "Image plan.png",
+          "images": [{"base64": png_b64, "mime_type": "image/png", "label": "plan.png"}],
+      }],
+  })
+  reply2 = await client.complete(
+      system_prompt="System prompt",
+      messages=history,
+      tools=schemas,
+      session=session,
+  )
+  assert reply2.text == "Done checking drawing."
+
+  call2 = captured_calls[1]
+  # Forbidden Claude Opus 5.5 params must never be sent:
+  for bad_key in ("temperature", "top_p", "top_k", "budget_tokens"):
+    assert bad_key not in call2
+  assert call2["tool_choice"] == {"type": "auto"}
+  assert call2["system"][0]["cache_control"] == {"type": "ephemeral"}
+  assert call2["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+  # Assistant blocks preserved with signature + redacted_thinking:
+  asst_blocks = call2["messages"][1]["content"]
+  assert asst_blocks[0]["signature"] == "sig_abc"
+  assert asst_blocks[1]["data"] == "opaque_blob"
+  # Tool result carries multimodal image + cache breakpoint:
+  tr_msg = call2["messages"][2]
+  assert tr_msg["content"][-1]["cache_control"] == {"type": "ephemeral"}
+  assert tr_msg["content"][0]["content"][1]["type"] == "image"
+
+
+# ---------------------------------------------------------------------------
+# 3. OpenAI Backend: Gemini Thought Signatures, Images, and 400 Remedy
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_openai_backend_gemini_signatures_and_remedy(
+    tmp_path: pathlib.Path,
+) -> None:
+  sent_kwargs: list[dict[str, Any]] = []
+
+  def make_chunk(
+      *,
+      content: str | None = None,
+      tool_calls: list[Any] | None = None,
+      finish: str | None = None,
+      usage: Any = None,
+  ) -> Any:
+    delta = types.SimpleNamespace(
+        content=content,
+        tool_calls=tool_calls,
+        model_extra={},
+    )
+    return types.SimpleNamespace(
+        choices=[types.SimpleNamespace(delta=delta, finish_reason=finish)],
+        usage=usage,
+    )
+
+  class FakeOpenAIClient:
+    def __init__(self) -> None:
+      self.chat = types.SimpleNamespace(completions=self)
+      self.attempt = 0
+
+    async def create(self, **kwargs: Any) -> Any:
+      sent_kwargs.append(kwargs)
+      self.attempt += 1
+      if self.attempt == 1:
+        # Simulate an endpoint rejecting max_completion_tokens
+        import httpx2
+        req = httpx2.Request("POST", "http://mock/v1/chat/completions")
+        resp = httpx2.Response(400, request=req)
+        raise llm.openai.BadRequestError(
+            "Unsupported parameter: 'max_completion_tokens' is not supported",
+            response=resp,
+            body=None,
+        )
+      if self.attempt == 2:
+        tc_part = types.SimpleNamespace(
+            index=0,
+            id="call_gem_1",
+            function=types.SimpleNamespace(
+                name="view_image",
+                arguments='{"path":"a.png"}',
+                model_extra={},
+            ),
+            model_extra={"extra_content": {"google": {"thought_signature": "gem_sig_99"}}},
+        )
+        chunks = [
+            make_chunk(tool_calls=[tc_part]),
+            make_chunk(
+                finish="tool_calls",
+                usage=types.SimpleNamespace(
+                    prompt_tokens=300,
+                    completion_tokens=40,
+                    prompt_tokens_details=types.SimpleNamespace(cached_tokens=100),
+                ),
+            ),
+        ]
+      else:
+        chunks = [
+            make_chunk(
+                content="Checked image.",
+                finish="stop",
+                usage=types.SimpleNamespace(prompt_tokens=450, completion_tokens=15),
+            )
+        ]
+
+      async def aiter():
+        for c in chunks:
+          yield c
+      return aiter()
+
+  cfg = config.HarnessConfig(
+      model_name="gemini-4-argon",
+      model_api="google-cloud/gemini-4-argon",
+      provider="openai",
+      openai_base_url="http://proxy/v1",
+      openai_api_key="test",
+      anthropic_base_url=None,
+      anthropic_api_key="test",
+      reasoning_effort_override=None,
+      openai_effort="high",
+      max_output_tokens=32000,
+      compact_at_tokens=150000,
+      enable_verifier=False,
+      max_verify_rounds=0,
+      min_verify_turns=4,
+      finish_margin_sec=180,
+      direct_mcp_max_tools=30,
+      direct_mcp_max_chars=15000,
+      tool_result_chars=28000,
+      keep_recent_results=10,
+      keep_recent_image_turns=4,
+      max_concurrent_tools=6,
+      request_timeout_sec=1800.0,
+      use_responses_api=False,
+  )
+  client = llm.LLMClient(cfg, openai_client=FakeOpenAIClient())
+  session = FakeSession(tmp_path)
+  schemas = [{"name": "view_image", "description": "View", "parameters": {"type": "object", "properties": {}}}]
+  history: list[dict[str, Any]] = [{"role": "user", "content": "Inspect a.png"}]
+
+  reply1 = await client.complete(
+      system_prompt="Sys", messages=history, tools=schemas, session=session
+  )
+  assert "max_tokens" in sent_kwargs[1]
+  assert sent_kwargs[1]["reasoning_effort"] == "high"
+  assert reply1.tool_calls[0]["extra"]["extra_content"]["google"]["thought_signature"] == "gem_sig_99"
+
+  history.append(reply1.to_message())
+  history.append({
+      "role": "tool_results",
+      "results": [{
+          "tool_call_id": "call_gem_1",
+          "name": "view_image",
+          "content": "Image a.png",
+          "images": [{"base64": base64.b64encode(make_png_bytes()).decode(), "mime_type": "image/png", "label": "a.png"}],
+      }],
+  })
+  reply2 = await client.complete(
+      system_prompt="Sys", messages=history, tools=schemas, session=session
+  )
+  assert reply2.text == "Checked image."
+  sent_msgs = sent_kwargs[2]["messages"]
+  # Gemini thought signature preserved on assistant tool_calls:
+  assert sent_msgs[2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "gem_sig_99"
+  # Tool result followed by user multimodal image_url message:
+  assert sent_msgs[3]["role"] == "tool"
+  assert sent_msgs[4]["role"] == "user"
+  assert sent_msgs[4]["content"][1]["type"] == "image_url"
+
+
+# ---------------------------------------------------------------------------
+# 4. Multimodal Media Tests (Image Downscaling/Cropping & PDF Rendering)
+# ---------------------------------------------------------------------------
+def test_media_image_and_pdf_crop() -> None:
+  big_png = make_png_bytes(width=2400, height=1800)
+  b64, mime, info = media.prepare_image_bytes(big_png, max_dim=1200)
+  assert mime == "image/png"
+  assert "delivered=1200x900" in info
+  assert len(base64.b64decode(b64)) > 0
+
+  _, _, crop_info = media.prepare_image_bytes(big_png, crop=[0.0, 0.0, 0.5, 0.5])
+  assert "delivered=1200x900" in crop_info
+
+  pdf_bytes = make_pdf_bytes(["Sheet S-101 Structural Framing", "Sheet E-201 Switchboard"])
+  summary, imgs = media.inspect_pdf_bytes(
+      pdf_bytes, pages="1-2", dpi=150, crop=[0.0, 0.0, 0.9, 0.5], extract_text=True
+  )
+  assert len(imgs) == 2
+  assert imgs[0]["mime_type"] == "image/png"
+  assert "Sheet S-101 Structural Framing" in summary
+  assert "Sheet E-201 Switchboard" in summary
+
+
+# ---------------------------------------------------------------------------
+# 5. Adaptive MCP Discovery (Small Direct vs Large BM25 + Image Response)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_mcp_adaptive_direct_and_lazy(tmp_path: pathlib.Path) -> None:
+  def make_http_handler(catalog: list[dict[str, Any]]):
+    async def handler(url: str, method: str, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+      req = json.loads(body.decode())
+      m = req["method"]
+      if m == "notifications/initialized":
+        return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+      if m == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {}}
+      elif m == "tools/list":
+        res = {"tools": catalog}
+      elif m == "tools/call":
+        tname = req["params"]["name"]
+        res = {
+            "content": [
+                {"type": "text", "text": f"called {tname}"},
+                {"type": "image", "data": base64.b64encode(make_png_bytes(64, 64)).decode(), "mimeType": "image/png"},
+            ]
+        }
+      else:
+        res = {}
+      return {
+          "status": 200,
+          "headers": {"Content-Type": "application/json"},
+          "body": json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode(),
+          "truncated": False,
+      }
+    return handler
+
+  # Small catalog -> direct mode, and bare "web_search" gets safely renamed
+  small_sess = FakeSession(
+      tmp_path, mcp_servers=[{"name": "cad", "url": "http://127.0.0.1:8000/mcp/"}]
+  )
+  small_sess.http_handler = make_http_handler([
+      {"name": "measure_clearance", "description": "Measure clash", "inputSchema": {"type": "object", "properties": {}}},
+  ])
+  mgr_small = mcp.MCPManager(small_sess, direct_max_tools=30, direct_max_chars=15000)
+  note_small = await mgr_small.connect()
+  assert mgr_small.direct_mode is True
+  assert "cad__measure_clearance" in mgr_small.tools_by_name
+  assert "Task MCP Tools" in note_small
+  assert mcp.unique_tool_name("web_search", {}) != "web_search"
+
+  # Large catalog (260 tools) -> lazy BM25 discovery + image return
+  large_catalog = [
+      {
+          "name": f"genericTool_{i}",
+          "description": f"Generic helper tool number {i}",
+          "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}},
+      }
+      for i in range(259)
+  ] + [{
+      "name": "calcVoltageDrop",
+      "description": "Compute low-voltage feeder cable voltage drop and ampacity",
+      "inputSchema": {"type": "object", "properties": {"amps": {"type": "number"}}},
+  }]
+  large_sess = FakeSession(
+      tmp_path, mcp_servers=[{"name": "electrical", "url": "http://127.0.0.1:8000/mcp/"}]
+  )
+  large_sess.http_handler = make_http_handler(large_catalog)
+  mgr_large = mcp.MCPManager(large_sess, direct_max_tools=30, direct_max_chars=15000)
+  note_large = await mgr_large.connect()
+  assert mgr_large.direct_mode is False
+  assert "260 local application tools" in note_large
+  found = mgr_large.find("voltage drop ampacity")
+  assert "electrical__calcVoltageDrop" in found.text
+  out = await mgr_large.call("electrical__calcVoltageDrop", {"amps": 100})
+  assert "called calcVoltageDrop" in out.text
+  assert len(out.images) == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. ToolExecutor: File Paging, Edit Lock, Spill Log, Read-Only Mode
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_tool_executor_operations(tmp_path: pathlib.Path) -> None:
+  sess = FakeSession(tmp_path)
+  mgr = mcp.MCPManager(sess)
+  ex = tools.ToolExecutor(sess, mgr)
+
+  # write_file + read_file paging + edit_file
+  w = await ex.execute("write_file", {"path": "calc.py", "content": "a = 1\nb = 2\nc = 1\n"})
+  assert "18 bytes" in w.text
+
+  r = await ex.execute("read_file", {"path": "calc.py", "offset": 2, "limit": 2})
+  assert "2: b = 2" in r.text and "3: c = 1" in r.text
+
+  # Ambiguous edit rejected
+  e_bad = await ex.execute("edit_file", {"path": "calc.py", "old_text": "1", "new_text": "9"})
+  assert "occurs 2 times" in e_bad.text
+
+  e_ok = await ex.execute("edit_file", {"path": "calc.py", "old_text": "b = 2", "new_text": "b = 42"})
+  assert "replaced 1 occurrence" in e_ok.text
+
+  # Read-only verifier blocks writes
+  ro_res = await ex.execute_batch(
+      [{"id": "1", "name": "write_file", "arguments": {"path": "x.txt", "content": "hi"}}],
+      read_only=True,
+  )
+  assert "disabled in read-only" in ro_res[0].text
+
+  # Binary hints on PNG & PDF
+  (tmp_path / "fig.png").write_bytes(make_png_bytes())
+  (tmp_path / "doc.pdf").write_bytes(make_pdf_bytes(["Hello"]))
+  assert "view_image" in (await ex.execute("read_file", {"path": "fig.png"})).text
+  assert "inspect_pdf" in (await ex.execute("read_file", {"path": "doc.pdf"})).text
+
+  # view_image & inspect_pdf return image payloads
+  v_out = await ex.execute("view_image", {"path": "fig.png"})
+  assert len(v_out.images) == 1
+  p_out = await ex.execute("inspect_pdf", {"path": "doc.pdf", "pages": "1"})
+  assert len(p_out.images) == 1 and "Hello" in p_out.text
+
+
+# ---------------------------------------------------------------------------
+# 7. Context Compaction: Image Dropping, Trimming, Signature & Tail Alignment
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_context_compaction_tiers(tmp_path: pathlib.Path) -> None:
+  cfg = config.HarnessConfig.from_env()
+  sess = FakeSession(tmp_path)
+
+  class FakeLLMForCompact:
+    def compact_threshold(self) -> int:
+      return 200
+    async def summarize(self, system_prompt, msgs, s, tools=None) -> str:
+      return "Deliverable /app/out.csv created; governing rev B confirmed."
+
+  history: list[dict[str, Any]] = [{"role": "user", "content": "Initial task instruction"}]
+  for i in range(6):
+    history.append({
+        "role": "assistant",
+        "text": f"Step {i}",
+        "tool_calls": [{"id": f"c{i}", "name": "inspect_pdf", "arguments": {}, "raw_arguments": "{}", "extra": {"extra_content": {"sig": i}}, "function_extra": {}}],
+        "anthropic_blocks": [
+            {"type": "thinking", "thinking": f"t{i}", "signature": f"sig{i}"},
+            {"type": "tool_use", "id": f"c{i}", "name": "inspect_pdf", "input": {}},
+        ],
+        "openai_extra": {},
+        "reasoning": "",
+    })
+    history.append({
+        "role": "tool_results",
+        "results": [{
+            "tool_call_id": f"c{i}",
+            "name": "inspect_pdf",
+            "content": "X" * 2000,
+            "images": [{"base64": "AAAA", "mime_type": "image/png", "label": f"p{i}"}],
+        }],
+    })
+
+  changed, _ = await context.compact_messages(
+      history, FakeLLMForCompact(), "System", sess, cfg, prompt_tokens=999999, force=False
+  )
+  assert changed is True
+  # Tier 2 replaced middle turns with handoff summary, keeping message[0] and aligned tail:
+  assert history[0]["content"] == "Initial task instruction"
+  assert "Engineering Handoff Notes" in history[1]["content"]
+  # Kept tail never starts with orphan tool_results:
+  assert history[2]["role"] == "assistant"
+  assert history[2]["anthropic_blocks"][0]["signature"].startswith("sig")
+
+
+# ---------------------------------------------------------------------------
+# 8. End-to-End WebSocket Serve Protocol v1 Integration Tests
+# ---------------------------------------------------------------------------
+def _free_port() -> int:
+  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.bind(("127.0.0.1", 0))
+    return int(s.getsockname()[1])
+
+
+@pytest.mark.asyncio
+async def test_e2e_websocket_worker_verifier_and_cancel(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  # Monkeypatch LLMClient inside harness.agent with a deterministic scriptable mock
+  class ScriptedLLM:
+    def __init__(self, cfg: config.HarnessConfig):
+      self.config = cfg
+      self.calls = 0
+
+    def compact_threshold(self) -> int:
+      return 150_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: taskbridge.Session,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      self.calls += 1
+      await session.usage(self.config.model_name, 100, 20, 50)
+      is_verifier = "adversarial peer review" in system_prompt
+
+      if "CANCEL_ME" in session.instruction:
+        await asyncio.sleep(10)
+        return llm.ModelReply(text="late", finish_reason="stop")
+
+      if "SMOKE_TASK" in session.instruction:
+        if self.calls == 1:
+          return llm.ModelReply(
+              tool_calls=[{
+                  "id": "t1",
+                  "name": "write_file",
+                  "arguments": {"path": "hello.txt", "content": "HELLO"},
+                  "raw_arguments": '{"path":"hello.txt","content":"HELLO"}',
+                  "extra": {},
+                  "function_extra": {},
+              }],
+              finish_reason="tool_calls",
+          )
+        return llm.ModelReply(text="Wrote hello.txt", finish_reason="stop")
+
+      # Multi-turn engineering task triggering verifier -> FAIL -> Worker fix -> PASS
+      if not is_verifier:
+        # Check if we are in fix round (FIX_ROUND_TEMPLATE was appended)
+        last_user = next(
+            (m.get("content", "") for m in reversed(messages) if m.get("role") == "user"),
+            "",
+        )
+        if "VERDICT: FAIL" in str(last_user):
+          if not any(
+              m.get("role") == "tool_results"
+              and any(r.get("tool_call_id") == "fix1" for r in m["results"])
+              for m in messages[-2:]
+          ):
+            return llm.ModelReply(
+                tool_calls=[{
+                    "id": "fix1",
+                    "name": "write_file",
+                    "arguments": {"path": "out.txt", "content": "FIXED_VALUE=42\n"},
+                    "raw_arguments": json.dumps({"path": "out.txt", "content": "FIXED_VALUE=42\n"}),
+                    "extra": {},
+                    "function_extra": {},
+                }],
+                finish_reason="tool_calls",
+            )
+          return llm.ModelReply(text="Fixed out.txt to FIXED_VALUE=42.", finish_reason="stop")
+
+        # Initial worker phase: do 4 tool calls (>= MIN_VERIFY_TURNS=4)
+        tool_turns = sum(1 for m in messages if m.get("role") == "tool_results")
+        if tool_turns < 4:
+          return llm.ModelReply(
+              tool_calls=[{
+                  "id": f"w{tool_turns}",
+                  "name": "write_file",
+                  "arguments": {"path": "out.txt", "content": f"DRAFT_{tool_turns}\n"},
+                  "raw_arguments": json.dumps({"path": "out.txt", "content": f"DRAFT_{tool_turns}\n"}),
+                  "extra": {},
+                  "function_extra": {},
+              }],
+              finish_reason="tool_calls",
+          )
+        return llm.ModelReply(text="Initial deliverable at out.txt.", finish_reason="stop")
+
+      # Verifier turns: read out.txt, return FAIL on DRAFT, PASS on FIXED_VALUE=42
+      if not any(m.get("role") == "tool_results" for m in messages):
+        return llm.ModelReply(
+            tool_calls=[{
+                "id": "v1",
+                "name": "read_file",
+                "arguments": {"path": "out.txt"},
+                "raw_arguments": '{"path":"out.txt"}',
+                "extra": {},
+                "function_extra": {},
+            }],
+            finish_reason="tool_calls",
+        )
+      last_tr = messages[-1]["results"][0]["content"]
+      if "FIXED_VALUE=42" in last_tr:
+        return llm.ModelReply(text="VERDICT: PASS", finish_reason="stop")
+      return llm.ModelReply(
+          text="VERDICT: FAIL\n1. [CRITICAL_HARD_GATE] out.txt must contain FIXED_VALUE=42.",
+          finish_reason="stop",
+      )
+
+  monkeypatch.setattr(agent, "LLMClient", ScriptedLLM)
+  monkeypatch.setenv("MODEL_NAME", "claude-opus-5-5")
+  monkeypatch.setenv("ENABLE_VERIFIER", "true")
+  monkeypatch.setenv("MIN_VERIFY_TURNS", "4")
+  monkeypatch.setenv("MAX_VERIFY_ROUNDS", "2")
+
+  port = _free_port()
+  server_task = asyncio.create_task(taskbridge.serve_forever(agent.solve, port=port))
+  await asyncio.sleep(0.05)
+
+  async def run_mock_evaluator(
+      instruction: str, workdir: pathlib.Path, send_cancel_after: float | None = None
+  ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    async with websockets.connect(
+        f"ws://127.0.0.1:{port}", max_size=16 << 20, proxy=None
+    ) as ws:
+      await ws.send(json.dumps({
+          "type": "task",
+          "protocol": 1,
+          "session": "sess1",
+          "instruction": instruction,
+          "workdir": str(workdir),
+          "limits": {
+              "agent_timeout_sec": 3600,
+              "exec_timeout_sec": 600,
+              "max_output_bytes": 100000,
+              "max_write_bytes": 10000000,
+          },
+          "mcp_servers": [],
+      }))
+
+      if send_cancel_after is not None:
+        await asyncio.sleep(send_cancel_after)
+        await ws.send(json.dumps({"type": "cancel", "reason": "timeout"}))
+
+      usages: list[dict[str, Any]] = []
+      while True:
+        frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+        ftype = frame.get("type")
+        if ftype in ("done", "error"):
+          return frame, usages
+        if ftype == "usage":
+          usages.append(frame)
+        elif ftype == "log":
+          continue
+        elif ftype == "write_file":
+          p = pathlib.Path(frame["path"])
+          p.parent.mkdir(parents=True, exist_ok=True)
+          raw = base64.b64decode(frame["content_b64"])
+          if frame.get("append") and p.exists():
+            raw = p.read_bytes() + raw
+          p.write_bytes(raw)
+          await ws.send(json.dumps({"type": "result", "id": frame["id"], "ok": True, "size": len(raw)}))
+        elif ftype == "read_file":
+          p = pathlib.Path(frame["path"])
+          data = p.read_bytes()
+          await ws.send(json.dumps({
+              "type": "result",
+              "id": frame["id"],
+              "ok": True,
+              "content_b64": base64.b64encode(data).decode(),
+              "size": len(data),
+              "truncated": False,
+          }))
+
+  try:
+    # A: Simple smoke task skips verifier cleanly
+    wd_smoke = tmp_path / "smoke"
+    wd_smoke.mkdir()
+    done_smoke, usages_smoke = await run_mock_evaluator("SMOKE_TASK", wd_smoke)
+    assert done_smoke["type"] == "done"
+    assert (wd_smoke / "hello.txt").read_text() == "HELLO"
+    assert len(usages_smoke) == 2
+
+    # B: Multi-turn engineering task triggers Verifier FAIL -> Worker fix -> Verifier PASS
+    wd_eng = tmp_path / "eng"
+    wd_eng.mkdir()
+    done_eng, usages_eng = await run_mock_evaluator("Design deliverable out.txt", wd_eng)
+    assert done_eng["type"] == "done"
+    assert (wd_eng / "out.txt").read_text() == "FIXED_VALUE=42\n"
+    assert "FIXED_VALUE=42" in done_eng["final_message"]
+    assert len(usages_eng) >= 8
+
+    # C: Cancel handling exits promptly with done inside < 5s (limit 10s)
+    wd_cancel = tmp_path / "cancel"
+    wd_cancel.mkdir()
+    done_cancel, _ = await run_mock_evaluator(
+        "CANCEL_ME long task", wd_cancel, send_cancel_after=0.1
+    )
+    assert done_cancel["type"] == "done"
+  finally:
+    server_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await server_task
