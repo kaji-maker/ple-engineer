@@ -264,6 +264,8 @@ async def test_anthropic_backend_caching_thinking_and_images(
       enable_verifier=False,
       max_verify_rounds=0,
       min_verify_turns=4,
+      verifier_max_turns=35,
+      verifier_followup_max_turns=20,
       finish_margin_sec=180,
       direct_mcp_max_tools=30,
       direct_mcp_max_chars=15000,
@@ -422,6 +424,8 @@ async def test_openai_backend_gemini_signatures_and_remedy(
       enable_verifier=False,
       max_verify_rounds=0,
       min_verify_turns=4,
+      verifier_max_turns=35,
+      verifier_followup_max_turns=20,
       finish_margin_sec=180,
       direct_mcp_max_tools=30,
       direct_mcp_max_chars=15000,
@@ -927,6 +931,8 @@ async def test_rate_limit_retry_recovers_after_seven_429s(
       enable_verifier=False,
       max_verify_rounds=0,
       min_verify_turns=4,
+      verifier_max_turns=35,
+      verifier_followup_max_turns=20,
       finish_margin_sec=180,
       direct_mcp_max_tools=30,
       direct_mcp_max_chars=15000,
@@ -948,3 +954,188 @@ async def test_rate_limit_retry_recovers_after_seven_429s(
   assert reply.text == "Recovered on 8th attempt"
   assert len(sleep_calls) == 7
   assert all(0.0 < s for s in sleep_calls)
+
+
+@pytest.mark.asyncio
+async def test_inspect_pdf_magic_byte_guard(tmp_path: pathlib.Path) -> None:
+  (tmp_path / "bundle.zip").write_bytes(b"PK\x03\x04\x14\x00dummyzipdata")
+  (tmp_path / "diagram.png").write_bytes(make_png_bytes())
+  (tmp_path / "notes.json").write_bytes(b'{"key": 123}\n')
+  (tmp_path / "valid.pdf").write_bytes(make_pdf_bytes(["Structural Calc Sheet"]))
+
+  sess = FakeSession(tmp_path)
+  executor = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  outputs = await executor.execute_batch([
+      {"id": "1", "name": "inspect_pdf", "arguments": {"path": "bundle.zip"}},
+      {"id": "2", "name": "inspect_pdf", "arguments": {"path": "diagram.png"}},
+      {"id": "3", "name": "inspect_pdf", "arguments": {"path": "notes.json"}},
+      {"id": "4", "name": "inspect_pdf", "arguments": {"path": "valid.pdf"}},
+  ])
+  assert "ZIP/Office archive" in outputs[0].text and outputs[0].images == []
+  assert "image/png" in outputs[1].text and "view_image" in outputs[1].text
+  assert outputs[1].images == []
+  assert "not a PDF" in outputs[2].text and outputs[2].images == []
+  assert "Structural Calc Sheet" in outputs[3].text
+  assert len(outputs[3].images) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_agent_loop_max_turns_wrap_up(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  (tmp_path / "spec.txt").write_text("ASD 2021")
+  cfg = config.HarnessConfig.from_env()
+  assert cfg.compact_at_tokens == 280000
+  assert cfg.verifier_max_turns == 35
+  assert cfg.verifier_followup_max_turns == 20
+
+  class TurnCapLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+      self.calls: list[tuple[str, str]] = []
+
+    def compact_threshold(self) -> int:
+      return 1_000_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      self.calls.append((tool_choice, str(messages[-1].get("content", ""))))
+      if tool_choice == "none":
+        return llm.ModelReply(
+            text="VERDICT: FAIL\n1. Reached turn budget.",
+            finish_reason="stop",
+        )
+      idx = len(self.calls)
+      return llm.ModelReply(
+          tool_calls=[{
+              "id": f"r{idx}",
+              "name": "read_file",
+              "arguments": {"path": "spec.txt"},
+              "raw_arguments": '{"path":"spec.txt"}',
+          }],
+          finish_reason="tool_calls",
+      )
+
+  sess = FakeSession(tmp_path)
+  executor = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  fake_llm = TurnCapLLM()
+  summary, calls_count = await agent.run_agent_loop(
+      sess,
+      fake_llm,
+      executor,
+      "Verifier system",
+      [{"role": "user", "content": "Audit deliverables"}],
+      read_only=True,
+      reserve_sec=60.0,
+      record_final=False,
+      max_turns=2,
+      wrap_up_prompt=agent.VERIFIER_WRAP_UP_PROMPT,
+  )
+  assert calls_count == 2
+  assert [c[0] for c in fake_llm.calls] == ["auto", "auto", "none"]
+  assert "Verification turn budget" in fake_llm.calls[-1][1]
+  assert "VERDICT: FAIL" in summary
+
+
+@pytest.mark.asyncio
+async def test_verifier_followup_receives_prior_round_verdict(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  verifier_initial_prompts: list[str] = []
+
+  class FollowupVerifierLLM:
+    def __init__(self, cfg: config.HarnessConfig):
+      self.config = cfg
+
+    def compact_threshold(self) -> int:
+      return 280_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      is_verifier = "adversarial peer review" in system_prompt
+      if not is_verifier:
+        last_user = str(messages[-1].get("content", ""))
+        if "VERDICT: FAIL" in last_user:
+          return llm.ModelReply(
+              tool_calls=[{
+                  "id": "fix_call",
+                  "name": "write_file",
+                  "arguments": {"path": "out.txt", "content": "VAL=100\n"},
+                  "raw_arguments": '{"path":"out.txt","content":"VAL=100\\n"}',
+              }],
+              finish_reason="tool_calls",
+          )
+        if any(m.get("role") == "tool_results" for m in messages):
+          tool_turns = sum(1 for m in messages if m.get("role") == "tool_results")
+          if any(
+              r.get("tool_call_id") == "fix_call"
+              for r in messages[-1].get("results", [])
+          ):
+            return llm.ModelReply(text="Fixed VAL=100", finish_reason="stop")
+          if tool_turns >= 4:
+            return llm.ModelReply(text="Draft ready", finish_reason="stop")
+        turn_i = sum(1 for m in messages if m.get("role") == "tool_results")
+        return llm.ModelReply(
+            tool_calls=[{
+                "id": f"w{turn_i}",
+                "name": "write_file",
+                "arguments": {"path": "out.txt", "content": f"DRAFT={turn_i}\n"},
+                "raw_arguments": json.dumps({"path": "out.txt", "content": f"DRAFT={turn_i}\n"}),
+            }],
+            finish_reason="tool_calls",
+        )
+
+      if not any(m.get("role") == "tool_results" for m in messages):
+        verifier_initial_prompts.append(str(messages[0].get("content", "")))
+        return llm.ModelReply(
+            tool_calls=[{
+                "id": f"v{len(verifier_initial_prompts)}",
+                "name": "read_file",
+                "arguments": {"path": "out.txt"},
+                "raw_arguments": '{"path":"out.txt"}',
+            }],
+            finish_reason="tool_calls",
+        )
+      content = messages[-1]["results"][0]["content"]
+      if "VAL=100" in content:
+        return llm.ModelReply(text="VERDICT: PASS", finish_reason="stop")
+      return llm.ModelReply(
+          text="VERDICT: FAIL\n1. [CRITICAL_HARD_GATE] out.txt needs VAL=100.",
+          finish_reason="stop",
+      )
+
+  monkeypatch.setattr(agent, "LLMClient", FollowupVerifierLLM)
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  monkeypatch.setenv("ENABLE_VERIFIER", "true")
+  monkeypatch.setenv("MIN_VERIFY_TURNS", "4")
+  monkeypatch.setenv("MAX_VERIFY_ROUNDS", "2")
+
+  sess = FakeSession(tmp_path, instruction="Write out.txt with VAL=100")
+  result = await agent.solve(sess)
+  assert "Fixed VAL=100" in result
+  assert len(verifier_initial_prompts) == 2
+  assert "Prior Review Defects" not in verifier_initial_prompts[0]
+  assert "Prior Review Defects (Round 1)" in verifier_initial_prompts[1]
+  assert "out.txt needs VAL=100." in verifier_initial_prompts[1]
+  assert "follow-up review round 2" in verifier_initial_prompts[1]

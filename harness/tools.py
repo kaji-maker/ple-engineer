@@ -484,6 +484,29 @@ class ToolExecutor:
     resolved = self.resolve_path(path)
     try:
       data = await self.session.read_file(resolved)
+      if data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return ToolOutput(
+            text=(
+                f"Error: `{path}` is a ZIP/Office archive (PK signature), not a"
+                " PDF. Use `bash` with Python (`zipfile`, `openpyxl`,"
+                " `python-docx`, `python-pptx`) to inspect it."
+            ),
+        )
+      img_mime = media.detect_image_mime(data)
+      if img_mime is not None:
+        return ToolOutput(
+            text=(
+                f"Error: `{path}` is a {img_mime} image, not a PDF. Call"
+                " `view_image` on it instead."
+            ),
+        )
+      if b"%PDF-" not in data[:1024]:
+        return ToolOutput(
+            text=(
+                f"Error: `{path}` is not a PDF (missing %PDF- header; inspect"
+                " it with `read_file` or `bash`)."
+            ),
+        )
       summary, images = media.inspect_pdf_bytes(
           data,
           pages=pages,

@@ -27,8 +27,10 @@ from .llm import CutOffError, LLMClient, ModelReply, OutOfTimeError
 from .mcp import MCPManager
 from .prompts import (
     FIX_ROUND_TEMPLATE,
+    VERIFIER_FOLLOWUP_USER_TEMPLATE,
     VERIFIER_SYSTEM_TEMPLATE,
     VERIFIER_USER_TEMPLATE,
+    VERIFIER_WRAP_UP_PROMPT,
     WORKER_SYSTEM_TEMPLATE,
     WRAP_UP_PROMPT,
 )
@@ -61,19 +63,31 @@ async def run_agent_loop(
     read_only: bool,
     reserve_sec: float,
     record_final: bool,
+    max_turns: int | None = None,
+    wrap_up_prompt: str = WRAP_UP_PROMPT,
 ) -> tuple[str, int]:
-  """Runs a tool-calling agent loop until answer or deadline reserve."""
+  """Runs a tool-calling agent loop until answer, turn cap, or reserve."""
   schemas = executor.schemas(read_only=read_only)
   nudges = 0
   head = ""
   tool_calls_count = 0
+  turns = 0
   prompt_tokens = estimate_tokens(messages, system_prompt)
 
   while True:
     left = session.time_left()
-    if left is not None and left < reserve_sec:
+    if (left is not None and left < reserve_sec) or (
+        max_turns is not None and turns >= max_turns
+    ):
       summary = await _wrap_up(
-          session, llm, system_prompt, messages, schemas, head, record_final
+          session,
+          llm,
+          system_prompt,
+          messages,
+          schemas,
+          head,
+          record_final,
+          wrap_up_prompt=wrap_up_prompt,
       )
       return summary, tool_calls_count
 
@@ -102,10 +116,18 @@ async def run_agent_loop(
       )
     except (CutOffError, OutOfTimeError):
       summary = await _wrap_up(
-          session, llm, system_prompt, messages, schemas, head, record_final
+          session,
+          llm,
+          system_prompt,
+          messages,
+          schemas,
+          head,
+          record_final,
+          wrap_up_prompt=wrap_up_prompt,
       )
       return summary, tool_calls_count
 
+    turns += 1
     prompt_tokens = reply.input_tokens or estimate_tokens(messages, system_prompt)
 
     if reply.text or reply.tool_calls or reply.anthropic_blocks:
@@ -174,12 +196,13 @@ async def _wrap_up(
     schemas: list[dict[str, Any]],
     head: str,
     record_final: bool,
+    wrap_up_prompt: str = WRAP_UP_PROMPT,
 ) -> str:
-  """Prompts once with tools disabled when nearing deadline."""
+  """Prompts once with tools disabled when nearing deadline or turn cap."""
   left = session.time_left()
   if left is not None and left < 6:
     return (head.strip() or session.final_message)
-  messages.append({"role": "user", "content": WRAP_UP_PROMPT})
+  messages.append({"role": "user", "content": wrap_up_prompt})
   wrap_reserve = 0.0 if left is None else max(2.0, left - min(30.0, max(5.0, left * 0.5)))
   try:
     reply = await llm.complete(
@@ -251,6 +274,7 @@ async def solve(session: taskbridge.Session) -> str:
       verifier_system = VERIFIER_SYSTEM_TEMPLATE.format(
           workdir=session.workdir, mcp_section=mcp_section
       )
+      prev_verdict = ""
       for round_idx in range(1, config.max_verify_rounds + 1):
         left = session.time_left()
         if left is not None and left < finish_margin + VERIFY_RESERVE_SEC:
@@ -259,13 +283,26 @@ async def solve(session: taskbridge.Session) -> str:
           )
           break
         await session.log(f"starting independent verifier round {round_idx}")
+        if round_idx == 1:
+          verifier_prompt = VERIFIER_USER_TEMPLATE.format(
+              instruction=session.instruction,
+              summary=summary or session.final_message or "(none)",
+              workdir=session.workdir,
+          )
+          verifier_max_turns = config.verifier_max_turns or None
+        else:
+          verifier_prompt = VERIFIER_FOLLOWUP_USER_TEMPLATE.format(
+              instruction=session.instruction,
+              prev_round=round_idx - 1,
+              prev_verdict=prev_verdict,
+              summary=summary or session.final_message or "(none)",
+              workdir=session.workdir,
+              round_idx=round_idx,
+          )
+          verifier_max_turns = config.verifier_followup_max_turns or None
         verifier_messages: list[dict[str, Any]] = [{
             "role": "user",
-            "content": VERIFIER_USER_TEMPLATE.format(
-                instruction=session.instruction,
-                summary=summary or session.final_message or "(none)",
-                workdir=session.workdir,
-            ),
+            "content": verifier_prompt,
         }]
         verdict, _ = await run_agent_loop(
             session,
@@ -276,7 +313,10 @@ async def solve(session: taskbridge.Session) -> str:
             read_only=True,
             reserve_sec=finish_margin + 90.0,
             record_final=False,
+            max_turns=verifier_max_turns,
+            wrap_up_prompt=VERIFIER_WRAP_UP_PROMPT,
         )
+        prev_verdict = verdict
         await session.log(f"verifier round {round_idx}: {verdict[:600]}")
         if is_verifier_pass(verdict):
           break

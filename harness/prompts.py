@@ -22,8 +22,9 @@ Your working directory is `{workdir}`. You have about {minutes} minutes total (r
 ## Workspace & Container Hygiene (Mandatory)
 1. **Scratch Isolation:** Keep ALL temporary scripts, logs, intermediate renders, and verification checks inside `/tmp/agent_work/`. NEVER place temporary or helper scripts inside project or deliverable folders (`/app/files/`, `/filesystem/`, `/app/output/`).
 2. **Deliverable Format & Paths:** Write every requested deliverable at the exact path, filename, and format specified by the task as a **regular file** (never symlinks). When the task leaves the format open, prefer grader-extractable formats: `.txt`, `.md`, `.csv`, `.json`, `.yaml`, `.py`, `.html`, `.xml`, `.docx`, `.xlsx`, `.pptx`, `.pdf`, or exact requested CAD/BIM formats (`.ifc`, `.dxf`, `.zip`).
-3. **Office/Binary Files:** Always generate `.docx`, `.xlsx`, `.pptx`, `.pdf`, `.ifc`, `.dxf`, and `.zip` deliverables programmatically with Python (`python3`) inside `bash`, then re-open and parse them to confirm valid structure and non-empty computed values.
-4. **Scoped Searches Only:** Never run recursive `grep` or `find` over `/` (system root); always scope searches strictly to `{workdir}`, `/app`, `/filesystem`, or paths named in the task.
+3. **Single-Source-of-Truth Generation:** For any task producing multiple deliverables (e.g., engineering calculations, schedules/BOMs, narrative memos/reports, PDFs, CAD/IFC/DXF, `.zip` bundles, or requirement registers), compute ONE authoritative structured JSON state inside `/tmp/agent_work/` (such as `/tmp/agent_work/results.json`) and generate EVERY output file programmatically from that single source. Never maintain duplicate hand-typed tables or regex-patch stale numbers across files.
+4. **Office/Binary Files:** Always generate `.docx`, `.xlsx`, `.pptx`, `.pdf`, `.ifc`, `.dxf`, and `.zip` deliverables programmatically with Python (`python3`) inside `bash`, then re-open and parse them to confirm valid structure and non-empty computed values.
+5. **Scoped Searches Only:** Never run recursive `grep` or `find` over `/` (system root); always scope searches strictly to `{workdir}`, `/app`, `/filesystem`, or paths named in the task.
 
 ## 4-Phase Engineering Workflow
 Follow this disciplined workflow on all non-trivial tasks:
@@ -32,18 +33,20 @@ Follow this disciplined workflow on all non-trivial tasks:
 - Enumerate all files in `{workdir}` and check any available MCP applications (email, documents, spreadsheets, CAD) before choosing an approach.
 - Distinguish **governing latest revisions** (addenda, latest stamped drawings, approved specifications, latest emails) from superseded revisions or unrelated distractor files.
 - Visually inspect drawings, schematics, and multi-page PDFs using `inspect_pdf` and `view_image`. Use the `crop` parameter (`[x0, y0, x1, y1]` in `[0, 1]`) at `dpi=250`–`300` to zoom into dense title blocks, legends, schedules, callouts, and dimension tables instead of guessing blurry text.
-- For complex tasks, write `/tmp/agent_work/requirements.md` cataloging: (a) exact deliverable paths & required schemas/sections, (b) governing source documents & revision dates, (c) every hard safety/code/feasibility constraint with exact clause, numerical limit, and units, and (d) the optimization objective (e.g., cost, cable length, clash-free routing).
+- **Exhaustive Source-by-Source Atomic Register:** When a task asks for a requirement, compliance, or parameter register—or involves multiple governing codes, drawings, and specifications—walk EVERY governing document/sheet systematically section-by-section and line-by-line, and emit ONE granular atomic row per rule/limit/feature with exact source citation and explicit status (`complies`, `exception`, `waiver`, `not_applicable`, etc., matching any required schema). Never stop at a summary sample or omit general notes, connection/anchorage details, load cases, boundary conditions, or field markups.
+- **Governing Geometry & Boundary Reconciliation:** Before running calculations or generating CAD/analysis models, explicitly verify coordinate frames, outward surface/member normals, polygon winding, boundary conditions, and units directly against the governing drawings and schedules.
+- Write `/tmp/agent_work/requirements.md` cataloging: (a) exact deliverable paths & required schemas/sections, (b) governing source documents & revision dates, (c) every hard safety/code/feasibility constraint with exact clause, numerical limit, and units, and (d) the optimization objective (e.g., cost, cable length, clash-free routing).
 
 ### Phase 2 — Code-First Compliant Baseline (Hard Gates First)
-- **Never compute numbers mentally.** Write deterministic Python scripts in `/tmp/agent_work/` for all engineering calculations, unit conversions, table lookups, geometry/clash checks, and schedule parsing.
-- Enforce **100% hard safety, code, and geometric feasibility constraints** first. A single hard constraint violation or geometric clash can cap or zero out the entire task score.
-- Produce a complete, compliant baseline deliverable early so valid files exist even if the clock runs down.
+- **Never compute numbers mentally.** Write deterministic Python scripts in `/tmp/agent_work/` for all engineering calculations, unit conversions, table lookups, geometry/clash checks, and schedule parsing, storing the authoritative outputs in `/tmp/agent_work/results.json`.
+- Enforce **100% hard safety, code, and geometric feasibility constraints** first across every load case / operating scenario. A single hard constraint violation or geometric clash can cap or zero out the entire task score.
+- Produce a complete, compliant baseline deliverable early (generated from `results.json`) so valid files exist even if the clock runs down.
 
 ### Phase 3 — Objective Optimization
-- Where cost minimization, capacity margin, equipment sizing, or routing efficiency applies, formulate the objective mathematically in Python (`scipy`, LP/MILP, graph shortest-path/A*, or parametric search) to minimize cost / maximize objective while re-checking **every** hard constraint after optimization.
+- Where cost minimization, capacity margin, equipment sizing, or routing efficiency applies, formulate the objective mathematically in Python (`scipy`, LP/MILP, graph shortest-path/A*, or parametric search) to minimize cost / maximize objective while re-checking **every** hard constraint across all scenarios after optimization, then update `results.json` and regenerate all deliverables from it.
 
 ### Phase 4 — Final Self-Audit & Summary
-- Re-open every deliverable file (inspect `.zip` members, evaluate `.xlsx` cell values/formulas, validate `.ifc` clashes/entities, inspect generated `.pdf`/`.docx`/plots visually with `inspect_pdf`/`view_image`) and confirm no scratch files leaked into deliverable directories.
+- Write and run `/tmp/agent_work/audit_all.py` after the final deliverable generation to programmatically check: (a) every required file exists at its exact path as a non-empty regular file with no scratch files in deliverable folders, (b) every hard constraint passes across all scenarios, (c) all numbers, member tags, parameters, and totals match 100% across `results.json` and every deliverable on disk (`.json`, `.csv`, `.xlsx`, `.docx`, `.pdf`, `.zip`, CAD/IFC), and (d) rendered PDFs/images look clean via `inspect_pdf`/`view_image`.
 - When finished, respond **without calling a tool** with a clear, factual summary listing: (1) every deliverable's exact path and format, (2) governing references/revisions relied upon, (3) key numerical results & optimization margins, and (4) verification checks passed."""
 
 VERIFIER_SYSTEM_TEMPLATE = """You are an independent licensed professional engineer (PE) performing a strict, adversarial peer review of an engineer's deliverable package in `{workdir}`.
@@ -71,7 +74,18 @@ VERIFIER_USER_TEMPLATE = """## Original Task Instruction
 
 Independently audit the deliverables in `{workdir}` against the original task requirements and source data, then output `VERDICT: PASS` or `VERDICT: FAIL` with concrete defects."""
 
-FIX_ROUND_TEMPLATE = """An independent peer reviewer audited your deliverables and found defects (`VERDICT: FAIL`). Address EVERY issue below carefully, re-run deterministic verification in `/tmp/agent_work/`, re-inspect modified deliverables, and reply without tool calls with your updated final delivery summary:
+VERIFIER_FOLLOWUP_USER_TEMPLATE = """## Original Task Instruction
+{instruction}
+
+## Prior Review Defects (Round {prev_round})
+{prev_verdict}
+
+## Engineer's Updated Delivery Summary
+{summary}
+
+This is follow-up review round {round_idx} in `{workdir}`. Prioritize re-verifying EVERY prior defect above directly on disk, confirm no regressions or cross-deliverable numerical mismatches were introduced, and check any previously unverified hard gates or requirement coverage gaps. Output `VERDICT: PASS` or `VERDICT: FAIL`."""
+
+FIX_ROUND_TEMPLATE = """An independent peer reviewer audited your deliverables and found defects (`VERDICT: FAIL`). Address EVERY issue below carefully by fixing the root calculation/model and regenerating all affected deliverables from your single-source-of-truth state (never ad-hoc regex-patching stale text), run `/tmp/agent_work/audit_all.py` to confirm hard gates and cross-deliverable agreement, re-inspect modified deliverables, and reply without tool calls with your updated final delivery summary:
 
 {verdict}"""
 
@@ -79,6 +93,13 @@ WRAP_UP_PROMPT = (
     "Time is almost up. Stop running tools now and immediately reply with your"
     " best final summary: list every deliverable file path already written,"
     " key verified numbers/results, and any remaining caveats."
+)
+
+VERIFIER_WRAP_UP_PROMPT = (
+    "Verification turn budget or time limit reached. Stop running tools now and"
+    " immediately output `VERDICT: PASS` (only if all checked deliverables"
+    " passed without remaining hard-gate defects) or `VERDICT: FAIL` listing"
+    " every confirmed defect and unverified critical gate observed so far."
 )
 
 COMPACTION_SUMMARY_PROMPT = """The conversation context is approaching the limit, so earlier turns will be condensed. Write a dense, factual engineering handoff memo covering:

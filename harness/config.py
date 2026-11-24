@@ -72,6 +72,8 @@ class HarnessConfig:
   enable_verifier: bool
   max_verify_rounds: int
   min_verify_turns: int
+  verifier_max_turns: int
+  verifier_followup_max_turns: int
   finish_margin_sec: int
   direct_mcp_max_tools: int
   direct_mcp_max_chars: int
@@ -120,10 +122,12 @@ class HarnessConfig:
         reasoning_effort_override=effort_override,
         openai_effort=default_openai_effort(model_name, effort_override),
         max_output_tokens=_env_int("MAX_OUTPUT_TOKENS", 32000),
-        compact_at_tokens=_env_int("COMPACT_AT_TOKENS", 150000),
+        compact_at_tokens=_env_int("COMPACT_AT_TOKENS", 280000),
         enable_verifier=_env_bool("ENABLE_VERIFIER", True),
         max_verify_rounds=_env_int("MAX_VERIFY_ROUNDS", 2),
         min_verify_turns=_env_int("MIN_VERIFY_TURNS", 4),
+        verifier_max_turns=_env_int("VERIFIER_MAX_TURNS", 35),
+        verifier_followup_max_turns=_env_int("VERIFIER_FOLLOWUP_MAX_TURNS", 20),
         finish_margin_sec=_env_int("FINISH_MARGIN_SEC", 180),
         direct_mcp_max_tools=_env_int("DIRECT_MCP_MAX_TOOLS", 30),
         direct_mcp_max_chars=_env_int("DIRECT_MCP_MAX_CHARS", 15000),
