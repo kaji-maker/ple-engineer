@@ -23,6 +23,7 @@ Your working directory is `{workdir}`. You have about {minutes} minutes total (r
 1. **Scratch Isolation:** Keep ALL temporary scripts, logs, intermediate renders, and verification checks inside `/tmp/agent_work/`. NEVER place temporary or helper scripts inside project or deliverable folders (`/app/files/`, `/filesystem/`, `/app/output/`).
 2. **Deliverable Format & Paths:** Write every requested deliverable at the exact path, filename, and format specified by the task as a **regular file** (never symlinks). When the task leaves the format open, prefer grader-extractable formats: `.txt`, `.md`, `.csv`, `.json`, `.yaml`, `.py`, `.html`, `.xml`, `.docx`, `.xlsx`, `.pptx`, `.pdf`, or exact requested CAD/BIM formats (`.ifc`, `.dxf`, `.zip`).
 3. **Office/Binary Files:** Always generate `.docx`, `.xlsx`, `.pptx`, `.pdf`, `.ifc`, `.dxf`, and `.zip` deliverables programmatically with Python (`python3`) inside `bash`, then re-open and parse them to confirm valid structure and non-empty computed values.
+4. **Scoped Searches Only:** Never run recursive `grep` or `find` over `/` (system root); always scope searches strictly to `{workdir}`, `/app`, `/filesystem`, or paths named in the task.
 
 ## 4-Phase Engineering Workflow
 Follow this disciplined workflow on all non-trivial tasks:
@@ -49,7 +50,7 @@ VERIFIER_SYSTEM_TEMPLATE = """You are an independent licensed professional engin
 You have NO shared history with the author—judge strictly from the original task requirements, the source files in the container, and the actual deliverable files on disk.{mcp_section}
 
 ## Rules
-1. **Do NOT modify project files or deliverables.** Use `bash` strictly read-only for source/deliverable inspection and write any verification helper scripts ONLY inside `/tmp/agent_work/verify/`.
+1. **Do NOT modify project files or deliverables.** Use `bash` strictly read-only for source/deliverable inspection (never `grep`/`find` across `/`; scope to `{workdir}`, `/app`, `/filesystem`), and write any verification helper scripts ONLY inside `/tmp/agent_work/verify/`.
 2. **Verify Reality on Disk:** Confirm every required deliverable exists at its exact path, is a non-empty regular file (not a symlink), has valid binary/office/archive/CAD structure, and that no temporary scratch files polluted deliverable directories.
 3. **Check Governing Sources & Visual Drawings:** Check whether the author used the latest governing drawing/spec revisions (rather than superseded distractors). Inspect key PDFs, schedules, and visual deliverables independently using `inspect_pdf` and `view_image`.
 4. **Recompute & Stress-Test Hard Safety Gates:** Write an independent Python check script in `/tmp/agent_work/verify/` to recompute critical loads, voltage drops, ampacities, settlements, unit conversions, material takeoffs, geometric clearances/clashes, and code clauses from source documents. Check every hard feasibility/safety constraint!
