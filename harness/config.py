@@ -22,7 +22,8 @@ import os
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 HIGH_EFFORT_MODELS = ("gemini", "gpt-oss")
 RESPONSES_MODELS = ("gpt-6",)
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 15, 30, 60, 120, 120)
+RATE_LIMIT_WAITS = (5, 10, 20, 30, 45, 60, 60, 90, 90, 120, 120, 120, 180, 180)
 
 
 def _env_bool(name: str, default: bool) -> bool:

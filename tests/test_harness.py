@@ -871,3 +871,80 @@ async def test_e2e_websocket_worker_verifier_and_cancel(
     server_task.cancel()
     with pytest.raises(asyncio.CancelledError):
       await server_task
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_recovers_after_seven_429s(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  import httpx2
+
+  sleep_calls: list[float] = []
+
+  async def fake_sleep(sec: float) -> None:
+    sleep_calls.append(sec)
+
+  monkeypatch.setattr(llm.asyncio, "sleep", fake_sleep)
+
+  class RateLimitedOpenAIClient:
+    def __init__(self) -> None:
+      self.chat = types.SimpleNamespace(completions=self)
+      self.attempt = 0
+
+    async def create(self, **kwargs: Any) -> Any:
+      self.attempt += 1
+      if self.attempt <= 7:
+        req = httpx2.Request("POST", "http://mock/v1/chat/completions")
+        resp = httpx2.Response(429, request=req)
+        raise llm.openai.RateLimitError(
+            "429 RESOURCE_EXHAUSTED: Resource exhausted. Please try again later.",
+            response=resp,
+            body=None,
+        )
+      delta = types.SimpleNamespace(content="Recovered on 8th attempt", tool_calls=None, model_extra={})
+      chunk = types.SimpleNamespace(
+          choices=[types.SimpleNamespace(delta=delta, finish_reason="stop")],
+          usage=types.SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+      )
+
+      async def aiter():
+        yield chunk
+
+      return aiter()
+
+  cfg = config.HarnessConfig(
+      model_name="gemini-4-argon",
+      model_api="google-cloud/gemini-4-argon",
+      provider="openai",
+      openai_base_url="http://proxy/v1",
+      openai_api_key="test",
+      anthropic_base_url=None,
+      anthropic_api_key="test",
+      reasoning_effort_override=None,
+      openai_effort="high",
+      max_output_tokens=32000,
+      compact_at_tokens=150000,
+      enable_verifier=False,
+      max_verify_rounds=0,
+      min_verify_turns=4,
+      finish_margin_sec=180,
+      direct_mcp_max_tools=30,
+      direct_mcp_max_chars=15000,
+      tool_result_chars=28000,
+      keep_recent_results=10,
+      keep_recent_image_turns=4,
+      max_concurrent_tools=6,
+      request_timeout_sec=1800.0,
+      use_responses_api=False,
+  )
+  client = llm.LLMClient(cfg, openai_client=RateLimitedOpenAIClient())
+  session = FakeSession(tmp_path)
+  reply = await client.complete(
+      system_prompt="Sys",
+      messages=[{"role": "user", "content": "Ping"}],
+      tools=[],
+      session=session,
+  )
+  assert reply.text == "Recovered on 8th attempt"
+  assert len(sleep_calls) == 7
+  assert all(0.0 < s for s in sleep_calls)

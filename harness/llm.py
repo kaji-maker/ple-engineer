@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import json
+import random
 import re
 import types
 from typing import Any
@@ -27,7 +28,12 @@ import anthropic
 import openai
 import taskbridge
 
-from .config import HarnessConfig, RETRY_WAITS
+from .config import HarnessConfig, RATE_LIMIT_WAITS, RETRY_WAITS
+
+RATE_LIMIT_TEXT_RE = re.compile(
+    r"\b429\b|resource_exhausted|rate[ _]?limit|overloaded|too many requests",
+    re.I,
+)
 
 CONTEXT_FULL_RE = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
@@ -398,9 +404,11 @@ class LLMClient:
 
     self._last_tools = tools
     reserve = float(self.config.finish_margin_sec) if reserve_sec is None else reserve_sec
-    waits = iter(RETRY_WAITS)
+    rate_waits = iter(RATE_LIMIT_WAITS)
+    other_waits = iter(RETRY_WAITS)
 
     while True:
+      status_code: int | None = None
       try:
         if self.config.provider == "anthropic":
           reply = await self._stream_anthropic(
@@ -427,6 +435,7 @@ class LLMClient:
           StreamBadRequestError,
       ) as exc:
         status = getattr(exc, "status_code", 400)
+        status_code = status
         err_text = str(exc)
         if status == 400:
           if CONTEXT_FULL_RE.search(err_text) and allow_compaction:
@@ -451,21 +460,26 @@ class LLMClient:
           openai.APIError,
           StreamCutError,
       ) as exc:
+        status_code = getattr(exc, "status_code", None)
         failure = exc
 
-      wait = next(waits, None)
+      is_rate_limit = status_code in (429, 503, 529) or bool(
+          RATE_LIMIT_TEXT_RE.search(str(failure))
+      )
+      wait = next(rate_waits if is_rate_limit else other_waits, None)
       if wait is None:
         raise failure
+      sleep_sec = round(wait * random.uniform(0.85, 1.15), 2)
       left = session.time_left()
-      if left is not None and left - wait < reserve:
+      if left is not None and left - sleep_sec < reserve:
         await session.log(
-            f"model call failed ({str(failure)[:250]}); no time to wait {wait}s"
+            f"model call failed ({str(failure)[:250]}); no time to wait {sleep_sec:.1f}s"
         )
         raise OutOfTimeError(str(failure)[:250]) from failure
       await session.log(
-          f"model call failed ({str(failure)[:250]}); retrying in {wait}s"
+          f"model call failed ({str(failure)[:250]}); retrying in {sleep_sec:.1f}s"
       )
-      await asyncio.sleep(wait)
+      await asyncio.sleep(sleep_sec)
 
   async def _handle_context_full(
       self,
