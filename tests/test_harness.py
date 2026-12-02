@@ -1139,3 +1139,145 @@ async def test_verifier_followup_receives_prior_round_verdict(
   assert "Prior Review Defects (Round 1)" in verifier_initial_prompts[1]
   assert "out.txt needs VAL=100." in verifier_initial_prompts[1]
   assert "follow-up review round 2" in verifier_initial_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_openai_non_retryable_wrapped_402_fails_fast(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  import httpx2
+
+  sleep_calls: list[float] = []
+
+  async def fake_sleep(sec: float) -> None:
+    sleep_calls.append(sec)
+
+  monkeypatch.setattr(llm.asyncio, "sleep", fake_sleep)
+
+  class BillingErrorOpenAIClient:
+    def __init__(self) -> None:
+      self.chat = types.SimpleNamespace(completions=self)
+      self.calls = 0
+
+    async def create(self, **kwargs: Any) -> Any:
+      self.calls += 1
+      req = httpx2.Request("POST", "http://mock/v1/chat/completions")
+      resp = httpx2.Response(500, request=req)
+      raise llm.openai.InternalServerError(
+          'Error code: 500 - {"error": {"code": 402, "message": "Your prepayment credits are depleted."}}',
+          response=resp,
+          body=None,
+      )
+
+  cfg = config.HarnessConfig(
+      model_name="gemini-4-hydrogen",
+      model_api="google-cloud/gemini-4-hydrogen",
+      provider="openai",
+      openai_base_url="http://proxy/v1",
+      openai_api_key="test",
+      anthropic_base_url=None,
+      anthropic_api_key="test",
+      reasoning_effort_override=None,
+      openai_effort="high",
+      max_output_tokens=32000,
+      compact_at_tokens=280000,
+      enable_verifier=False,
+      max_verify_rounds=0,
+      min_verify_turns=4,
+      verifier_max_turns=35,
+      verifier_followup_max_turns=20,
+      finish_margin_sec=180,
+      direct_mcp_max_tools=30,
+      direct_mcp_max_chars=15000,
+      tool_result_chars=28000,
+      keep_recent_results=10,
+      keep_recent_image_turns=4,
+      max_concurrent_tools=6,
+      request_timeout_sec=1800.0,
+      use_responses_api=False,
+  )
+  fake_openai = BillingErrorOpenAIClient()
+  client = llm.LLMClient(cfg, openai_client=fake_openai)
+  session = FakeSession(tmp_path)
+  with pytest.raises(llm.openai.InternalServerError):
+    await client.complete(
+        system_prompt="Sys",
+        messages=[{"role": "user", "content": "Ping"}],
+        tools=[],
+        session=session,
+    )
+  assert fake_openai.calls == 1
+  assert len(sleep_calls) == 0
+  assert any("non-retryable model error" in log for log in session.logs)
+
+
+@pytest.mark.asyncio
+async def test_verifier_fatal_error_preserves_worker_summary(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  class VerifierFailLLM:
+    def __init__(self, cfg: config.HarnessConfig):
+      self.config = cfg
+
+    def compact_threshold(self) -> int:
+      return 280_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      if "adversarial peer review" in system_prompt:
+        raise RuntimeError("402 credits depleted")
+      tool_turns = sum(1 for m in messages if m.get("role") == "tool_results")
+      if tool_turns >= 4:
+        return llm.ModelReply(
+            text="Worker deliverable complete at out.txt", finish_reason="stop"
+        )
+      return llm.ModelReply(
+          tool_calls=[{
+              "id": f"w{tool_turns}",
+              "name": "write_file",
+              "arguments": {"path": "out.txt", "content": f"step={tool_turns}\n"},
+              "raw_arguments": json.dumps(
+                  {"path": "out.txt", "content": f"step={tool_turns}\n"}
+              ),
+          }],
+          finish_reason="tool_calls",
+      )
+
+  monkeypatch.setattr(agent, "LLMClient", VerifierFailLLM)
+  monkeypatch.setenv("MODEL_NAME", "gemini-4-hydrogen")
+  monkeypatch.setenv("ENABLE_VERIFIER", "true")
+  monkeypatch.setenv("MIN_VERIFY_TURNS", "4")
+  monkeypatch.setenv("MAX_VERIFY_ROUNDS", "2")
+
+  sess = FakeSession(tmp_path, instruction="Write out.txt")
+  result = await agent.solve(sess)
+  assert "Worker deliverable complete at out.txt" in result
+  assert any("verifier aborted at round 1" in log for log in sess.logs)
+
+
+def test_prompts_v12_general_engineering_guards() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+
+  assert "verbatim printed constants" in worker
+  assert "thousands-separator commas" in worker
+  assert "physical sign consistency and global equilibrium" in worker
+  assert "ceil(L / s_max) + 1" in worker
+  assert "< 2–3%` safety margin" in worker
+
+  assert "global physical equilibrium" in verifier
+  assert "ceil(L / s_max) + 1" in verifier
+  assert "verbatim fidelity" in verifier
+

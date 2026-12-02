@@ -35,6 +35,19 @@ RATE_LIMIT_TEXT_RE = re.compile(
     re.I,
 )
 
+NON_RETRYABLE_ERROR_RE = re.compile(
+    r'"code"\s*:\s*40[123]\b'
+    r"|status[_ ]?code['\":=\s]+40[123]\b"
+    r"|prepayment credits"
+    r"|credits? (?:are |is )?depleted"
+    r"|insufficient_quota"
+    r"|invalid_api_key"
+    r"|api[ _]?key[^.\n]{0,30}not valid"
+    r"|authentication_error"
+    r"|permission_denied",
+    re.I,
+)
+
 CONTEXT_FULL_RE = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
     r" tokens|prompt is too long|maximum prompt length"
@@ -462,6 +475,12 @@ class LLMClient:
       ) as exc:
         status_code = getattr(exc, "status_code", None)
         failure = exc
+
+      if NON_RETRYABLE_ERROR_RE.search(str(failure)):
+        await session.log(
+            f"non-retryable model error ({str(failure)[:250]}); aborting retries"
+        )
+        raise failure
 
       is_rate_limit = status_code in (429, 503, 529) or bool(
           RATE_LIMIT_TEXT_RE.search(str(failure))

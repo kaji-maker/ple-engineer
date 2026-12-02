@@ -304,18 +304,27 @@ async def solve(session: taskbridge.Session) -> str:
             "role": "user",
             "content": verifier_prompt,
         }]
-        verdict, _ = await run_agent_loop(
-            session,
-            llm,
-            executor,
-            verifier_system,
-            verifier_messages,
-            read_only=True,
-            reserve_sec=finish_margin + 90.0,
-            record_final=False,
-            max_turns=verifier_max_turns,
-            wrap_up_prompt=VERIFIER_WRAP_UP_PROMPT,
-        )
+        try:
+          verdict, _ = await run_agent_loop(
+              session,
+              llm,
+              executor,
+              verifier_system,
+              verifier_messages,
+              read_only=True,
+              reserve_sec=finish_margin + 90.0,
+              record_final=False,
+              max_turns=verifier_max_turns,
+              wrap_up_prompt=VERIFIER_WRAP_UP_PROMPT,
+          )
+        except taskbridge.Cancelled:
+          raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          await session.log(
+              f"verifier aborted at round {round_idx}: {type(exc).__name__}:"
+              f" {str(exc)[:250]}"
+          )
+          break
         prev_verdict = verdict
         await session.log(f"verifier round {round_idx}: {verdict[:600]}")
         if is_verifier_pass(verdict):
