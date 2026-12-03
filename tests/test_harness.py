@@ -986,7 +986,7 @@ async def test_run_agent_loop_max_turns_wrap_up(
   monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
   (tmp_path / "spec.txt").write_text("ASD 2021")
   cfg = config.HarnessConfig.from_env()
-  assert cfg.compact_at_tokens == 280000
+  assert cfg.compact_at_tokens == 180000
   assert cfg.verifier_max_turns == 35
   assert cfg.verifier_followup_max_turns == 20
 
@@ -1280,4 +1280,78 @@ def test_prompts_v12_general_engineering_guards() -> None:
   assert "global physical equilibrium" in verifier
   assert "ceil(L / s_max) + 1" in verifier
   assert "verbatim fidelity" in verifier
+
+
+@pytest.mark.asyncio
+async def test_verifier_wrap_up_never_leaks_worker_final_message(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-4-hydrogen")
+  (tmp_path / "spec.txt").write_text("TIA-942")
+  cfg = config.HarnessConfig.from_env()
+
+  class EmptyWrapUpLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+
+    def compact_threshold(self) -> int:
+      return 180_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      if tool_choice == "none":
+        return llm.ModelReply(text="", finish_reason="stop")
+      return llm.ModelReply(
+          tool_calls=[{
+              "id": "r1",
+              "name": "read_file",
+              "arguments": {"path": "spec.txt"},
+              "raw_arguments": '{"path":"spec.txt"}',
+          }],
+          finish_reason="tool_calls",
+      )
+
+  sess = FakeSession(tmp_path)
+  sess.final_message = "Worker summary that must not leak as verifier verdict"
+  executor = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  summary, calls_count = await agent.run_agent_loop(
+      sess,
+      EmptyWrapUpLLM(),
+      executor,
+      "Verifier system",
+      [{"role": "user", "content": "Audit deliverables"}],
+      read_only=True,
+      reserve_sec=60.0,
+      record_final=False,
+      max_turns=1,
+      wrap_up_prompt=agent.VERIFIER_WRAP_UP_PROMPT,
+  )
+  assert calls_count == 1
+  assert summary == ""
+  assert agent.is_verifier_pass(summary) is True
+
+
+def test_prompts_v13_3d_clash_guards() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+
+  assert "ALL pairs of distinct solid elements" in worker
+  assert "same-service" in worker
+  assert "solid extents rather than centerlines" in worker
+
+  assert "all-pairs 3D solid/mesh clash checks" in verifier
+  assert "3D solid-extent clearance checks" in verifier
+
 

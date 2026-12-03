@@ -151,7 +151,8 @@ async def run_agent_loop(
           })
           continue
       if combined_text or nudges >= 2:
-        return combined_text or session.final_message, tool_calls_count
+        fallback = session.final_message if record_final else ""
+        return combined_text or fallback, tool_calls_count
       nudges += 1
       messages.append({
           "role": "user",
@@ -200,8 +201,9 @@ async def _wrap_up(
 ) -> str:
   """Prompts once with tools disabled when nearing deadline or turn cap."""
   left = session.time_left()
+  fallback = session.final_message if record_final else ""
   if left is not None and left < 6:
-    return (head.strip() or session.final_message)
+    return (head.strip() or fallback)
   messages.append({"role": "user", "content": wrap_up_prompt})
   wrap_reserve = 0.0 if left is None else max(2.0, left - min(30.0, max(5.0, left * 0.5)))
   try:
@@ -217,9 +219,9 @@ async def _wrap_up(
     text = (head + reply.text).strip()
     if record_final and text:
       session.final_message = text
-    return text or session.final_message
+    return text or fallback
   except Exception:  # pylint: disable=broad-exception-caught
-    return (head.strip() or session.final_message)
+    return (head.strip() or fallback)
 
 
 async def solve(session: taskbridge.Session) -> str:

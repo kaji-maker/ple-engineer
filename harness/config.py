@@ -122,7 +122,7 @@ class HarnessConfig:
         reasoning_effort_override=effort_override,
         openai_effort=default_openai_effort(model_name, effort_override),
         max_output_tokens=_env_int("MAX_OUTPUT_TOKENS", 32000),
-        compact_at_tokens=_env_int("COMPACT_AT_TOKENS", 280000),
+        compact_at_tokens=_env_int("COMPACT_AT_TOKENS", 180000),
         enable_verifier=_env_bool("ENABLE_VERIFIER", True),
         max_verify_rounds=_env_int("MAX_VERIFY_ROUNDS", 2),
         min_verify_turns=_env_int("MIN_VERIFY_TURNS", 4),

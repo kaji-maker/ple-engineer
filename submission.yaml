@@ -20,7 +20,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "280000"
+  COMPACT_AT_TOKENS: "180000"
   ENABLE_VERIFIER: "true"
   MAX_VERIFY_ROUNDS: "2"
   MIN_VERIFY_TURNS: "4"
