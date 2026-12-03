@@ -989,7 +989,7 @@ async def test_run_agent_loop_max_turns_wrap_up(
   assert cfg.compact_at_tokens == 180000
   assert cfg.max_verify_rounds == 2
   assert cfg.verifier_max_turns == 30
-  assert cfg.verifier_followup_max_turns == 15
+  assert cfg.verifier_followup_max_turns == 20
 
   class TurnCapLLM:
     def __init__(self) -> None:
@@ -1507,5 +1507,74 @@ async def test_run_agent_loop_detects_and_breaks_identical_tool_loop(
   assert any("[LOOP ALERT:" in msg for msg in fake_llm.seen_tool_msgs)
   assert any("loop_guard: breaking after 5 identical consecutive tool batches" in log for log in sess.logs)
   assert "Broke out of loop cleanly." in summary
+
+
+@pytest.mark.asyncio
+async def test_wrap_up_gives_180s_budget_and_retries_without_tools_on_empty_text(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  cfg = config.HarnessConfig.from_env()
+  calls: list[dict[str, Any]] = []
+
+  class WrapUpFallbackLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      calls.append({
+          "tools": tools,
+          "tool_choice": tool_choice,
+          "reserve_sec": reserve_sec,
+          "last_user": str(messages[-1].get("content") or ""),
+      })
+      if len(calls) == 1:
+        return llm.ModelReply(text="", finish_reason="stop")
+      return llm.ModelReply(text="VERDICT: FAIL\n1. Recovered on plain-text retry.", finish_reason="stop")
+
+  sess = FakeSession(tmp_path, agent_timeout_sec=3600.0)
+  schemas = [{"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {}}}]
+  result = await agent._wrap_up(
+      sess,
+      WrapUpFallbackLLM(),
+      "Verifier system",
+      [{"role": "user", "content": "Audit deliverables"}],
+      schemas,
+      "",
+      False,
+      wrap_up_prompt=agent.VERIFIER_WRAP_UP_PROMPT,
+  )
+  assert len(calls) == 2
+  assert calls[0]["tool_choice"] == "none"
+  assert calls[0]["tools"] == schemas
+  assert calls[0]["reserve_sec"] == pytest.approx(3420.0)
+  assert calls[1]["tools"] == []
+  assert calls[1]["tool_choice"] == "auto"
+  assert "plain text only" in calls[1]["last_user"]
+  assert "VERDICT: FAIL" in result
+
+
+def test_prompts_v16_narrative_and_followup_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+  from harness import prompts
+
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  monkeypatch.delenv("VERIFIER_FOLLOWUP_MAX_TURNS", raising=False)
+  cfg = config.HarnessConfig.from_env()
+  assert cfg.verifier_followup_max_turns == 20
+
+  assert "narrative memo, report, or basis-of-design document" in prompts.WORKER_SYSTEM_TEMPLATE
+  assert "narrative memos or basis-of-design documents" in prompts.VERIFIER_SYSTEM_TEMPLATE
+  assert "Start directly by checking each prior defect" in prompts.VERIFIER_FOLLOWUP_USER_TEMPLATE
 
 

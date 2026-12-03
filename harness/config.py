@@ -129,7 +129,7 @@ class HarnessConfig:
         max_verify_rounds=_env_int("MAX_VERIFY_ROUNDS", 2),
         min_verify_turns=_env_int("MIN_VERIFY_TURNS", 4),
         verifier_max_turns=_env_int("VERIFIER_MAX_TURNS", 30),
-        verifier_followup_max_turns=_env_int("VERIFIER_FOLLOWUP_MAX_TURNS", 15),
+        verifier_followup_max_turns=_env_int("VERIFIER_FOLLOWUP_MAX_TURNS", 20),
         finish_margin_sec=_env_int("FINISH_MARGIN_SEC", 180),
         direct_mcp_max_tools=_env_int("DIRECT_MCP_MAX_TOOLS", 30),
         direct_mcp_max_chars=_env_int("DIRECT_MCP_MAX_CHARS", 15000),

@@ -286,7 +286,7 @@ async def _wrap_up(
   if left is not None and left < 6:
     return (head.strip() or fallback)
   messages.append({"role": "user", "content": wrap_up_prompt})
-  wrap_reserve = 0.0 if left is None else max(2.0, left - min(30.0, max(5.0, left * 0.5)))
+  wrap_reserve = 0.0 if left is None else max(2.0, left - min(180.0, max(10.0, left * 0.5)))
   try:
     reply = await llm.complete(
         system_prompt=system_prompt,
@@ -298,10 +298,33 @@ async def _wrap_up(
         head=head if record_final else None,
     )
     text = (head + reply.text).strip()
+    if not text and schemas:
+      left_retry = session.time_left()
+      if left_retry is None or left_retry > 10:
+        messages.append({
+            "role": "user",
+            "content": "Reply now in plain text only without tool calls.",
+        })
+        retry_reserve = (
+            0.0
+            if left_retry is None
+            else max(2.0, left_retry - min(180.0, max(10.0, left_retry * 0.5)))
+        )
+        reply_retry = await llm.complete(
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=[],
+            session=session,
+            tool_choice="auto",
+            reserve_sec=retry_reserve,
+            head=head if record_final else None,
+        )
+        text = (head + reply_retry.text).strip()
     if record_final and text:
       session.final_message = text
     return text or fallback
-  except Exception:  # pylint: disable=broad-exception-caught
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    await session.log(f"wrap_up failed: {type(exc).__name__}: {str(exc)[:200]}")
     return (head.strip() or fallback)
 
 
