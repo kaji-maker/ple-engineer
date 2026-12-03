@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -53,6 +54,31 @@ def is_verifier_pass(verdict: str) -> bool:
   return False
 
 
+def _batch_signature(tool_calls: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+  """Returns canonical `(name, sorted_args_json)` signature for a tool-call batch."""
+  return tuple(
+      (
+          str(c.get("name") or ""),
+          json.dumps(c.get("arguments") or {}, sort_keys=True, default=str),
+      )
+      for c in tool_calls
+  )
+
+
+def _outputs_all_failed(outputs: list[Any]) -> bool:
+  """Returns True when every tool output in a non-empty batch indicates failure."""
+  if not outputs:
+    return False
+  for out in outputs:
+    text = str(getattr(out, "text", "") or "")
+    if not (
+        text.lstrip().lower().startswith("error:")
+        or re.match(r"^\s*exit code\s+[1-9]\d*\b", text, re.I)
+    ):
+      return False
+  return True
+
+
 async def run_agent_loop(
     session: taskbridge.Session,
     llm: LLMClient,
@@ -73,6 +99,9 @@ async def run_agent_loop(
   tool_calls_count = 0
   turns = 0
   prompt_tokens = estimate_tokens(messages, system_prompt)
+  last_sig: tuple[tuple[str, str], ...] | None = None
+  repeat_streak = 0
+  error_streak = 0
 
   while True:
     left = session.time_left()
@@ -168,6 +197,11 @@ async def run_agent_loop(
     tool_calls_count += len(reply.tool_calls)
     outputs = await executor.execute_batch(reply.tool_calls, read_only=read_only)
 
+    sig = _batch_signature(reply.tool_calls)
+    repeat_streak = repeat_streak + 1 if sig == last_sig else 1
+    last_sig = sig
+    error_streak = error_streak + 1 if _outputs_all_failed(outputs) else 0
+
     left_now = session.time_left()
     time_tag = (
         f"\n[{max(0, int(left_now // 60))} minutes remaining]"
@@ -185,6 +219,53 @@ async def run_agent_loop(
           "content": text_val,
           "images": out.images,
       })
+
+    if results_payload and max_turns is not None:
+      remaining = max_turns - turns
+      warn_window = min(15, max(5, max_turns // 5))
+      if 0 < remaining <= 5:
+        results_payload[-1]["content"] += (
+            f"\n[TURN BUDGET CRITICAL: only {remaining} turn(s) remaining —"
+            " finalize and verify deliverables on disk now, then reply with"
+            " your final summary without tool calls.]"
+        )
+      elif 0 < remaining <= warn_window:
+        results_payload[-1]["content"] += (
+            f"\n[{remaining} turn(s) remaining in this phase — converge now,"
+            " finalize deliverables on disk, and run your final audit.]"
+        )
+
+    if repeat_streak >= 5:
+      messages.append({"role": "tool_results", "results": results_payload})
+      await session.log(
+          f"loop_guard: breaking after {repeat_streak} identical consecutive tool batches"
+      )
+      summary = await _wrap_up(
+          session,
+          llm,
+          system_prompt,
+          messages,
+          schemas,
+          head,
+          record_final,
+          wrap_up_prompt=wrap_up_prompt,
+      )
+      return summary, tool_calls_count
+
+    if results_payload:
+      if repeat_streak >= 3:
+        results_payload[-1]["content"] += (
+            f"\n[LOOP ALERT: You repeated the exact same tool call(s)"
+            f" {repeat_streak} times in a row. Stop repeating them—diagnose"
+            " the root cause or switch strategy before continuing.]"
+        )
+      elif error_streak >= 5 and error_streak % 2 == 1:
+        results_payload[-1]["content"] += (
+            f"\n[STAGNATION ALERT: {error_streak} consecutive turns had"
+            " failing commands/tools. Step back, inspect the root cause"
+            " analytically, and change approach instead of retrying.]"
+        )
+
     messages.append({"role": "tool_results", "results": results_payload})
     prompt_tokens = max(prompt_tokens, estimate_tokens(messages, system_prompt))
 
@@ -270,6 +351,7 @@ async def solve(session: taskbridge.Session) -> str:
         read_only=False,
         reserve_sec=finish_margin,
         record_final=True,
+        max_turns=config.worker_max_turns or None,
     )
 
     if config.enable_verifier and worker_calls >= config.min_verify_turns:
@@ -347,6 +429,7 @@ async def solve(session: taskbridge.Session) -> str:
             read_only=False,
             reserve_sec=finish_margin,
             record_final=True,
+            max_turns=config.fix_max_turns or None,
         )
         worker_calls += fix_calls
         if fixed_summary:

@@ -1361,3 +1361,151 @@ def test_prompts_v13_3d_clash_guards() -> None:
   assert "3D solid-extent clearance checks" in verifier
 
 
+def test_config_v15_worker_and_fix_turn_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  monkeypatch.delenv("WORKER_MAX_TURNS", raising=False)
+  monkeypatch.delenv("FIX_MAX_TURNS", raising=False)
+  cfg_default = config.HarnessConfig.from_env()
+  assert cfg_default.worker_max_turns == 120
+  assert cfg_default.fix_max_turns == 45
+
+  monkeypatch.setenv("WORKER_MAX_TURNS", "80")
+  monkeypatch.setenv("FIX_MAX_TURNS", "30")
+  cfg_custom = config.HarnessConfig.from_env()
+  assert cfg_custom.worker_max_turns == 80
+  assert cfg_custom.fix_max_turns == 30
+
+
+@pytest.mark.asyncio
+async def test_run_agent_loop_turn_budget_warnings(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  (tmp_path / "spec.txt").write_text("ASHRAE 90.1")
+  cfg = config.HarnessConfig.from_env()
+
+  class BudgetWarnLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+      self.seen_tool_msgs: list[str] = []
+      self.calls: list[str] = []
+
+    def compact_threshold(self) -> int:
+      return 1_000_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      self.calls.append(tool_choice)
+      for m in messages:
+        if m.get("role") == "tool_results":
+          for r in m.get("results", []):
+            self.seen_tool_msgs.append(str(r.get("content") or ""))
+      if tool_choice == "none":
+        return llm.ModelReply(text="Wrapped up at turn budget.", finish_reason="stop")
+      idx = len(self.calls)
+      return llm.ModelReply(
+          tool_calls=[{
+              "id": f"b{idx}",
+              "name": "read_file",
+              "arguments": {"path": "spec.txt", "offset": idx},
+              "raw_arguments": json.dumps({"path": "spec.txt", "offset": idx}),
+          }],
+          finish_reason="tool_calls",
+      )
+
+  sess = FakeSession(tmp_path)
+  executor = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  fake_llm = BudgetWarnLLM()
+  summary, calls_count = await agent.run_agent_loop(
+      sess,
+      fake_llm,
+      executor,
+      "Worker system",
+      [{"role": "user", "content": "Solve task"}],
+      read_only=False,
+      reserve_sec=60.0,
+      record_final=True,
+      max_turns=6,
+  )
+  assert calls_count == 6
+  assert fake_llm.calls == ["auto"] * 6 + ["none"]
+  assert any("TURN BUDGET CRITICAL" in msg for msg in fake_llm.seen_tool_msgs)
+  assert "Wrapped up at turn budget." in summary
+
+
+@pytest.mark.asyncio
+async def test_run_agent_loop_detects_and_breaks_identical_tool_loop(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  (tmp_path / "spec.txt").write_text("TIA-942")
+  cfg = config.HarnessConfig.from_env()
+
+  class RepeatingToolLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+      self.calls: list[str] = []
+      self.seen_tool_msgs: list[str] = []
+
+    def compact_threshold(self) -> int:
+      return 1_000_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      self.calls.append(tool_choice)
+      if messages and messages[-1].get("role") == "tool_results":
+        self.seen_tool_msgs.append(str(messages[-1]["results"][-1].get("content") or ""))
+      if tool_choice == "none":
+        return llm.ModelReply(text="Broke out of loop cleanly.", finish_reason="stop")
+      idx = len(self.calls)
+      return llm.ModelReply(
+          tool_calls=[{
+              "id": f"dup{idx}",
+              "name": "read_file",
+              "arguments": {"path": "spec.txt"},
+              "raw_arguments": '{"path":"spec.txt"}',
+          }],
+          finish_reason="tool_calls",
+      )
+
+  sess = FakeSession(tmp_path)
+  executor = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  fake_llm = RepeatingToolLLM()
+  summary, calls_count = await agent.run_agent_loop(
+      sess,
+      fake_llm,
+      executor,
+      "Worker system",
+      [{"role": "user", "content": "Solve task"}],
+      read_only=False,
+      reserve_sec=60.0,
+      record_final=True,
+      max_turns=20,
+  )
+  assert calls_count == 5
+  assert fake_llm.calls == ["auto"] * 5 + ["none"]
+  assert any("[LOOP ALERT:" in msg for msg in fake_llm.seen_tool_msgs)
+  assert any("loop_guard: breaking after 5 identical consecutive tool batches" in log for log in sess.logs)
+  assert "Broke out of loop cleanly." in summary
+
+

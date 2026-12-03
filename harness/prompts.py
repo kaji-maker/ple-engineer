@@ -25,7 +25,7 @@ Your working directory is `{workdir}`. You have about {minutes} minutes total (r
 3. **Single-Source-of-Truth Generation:** For any task producing multiple deliverables (e.g., engineering calculations, schedules/BOMs, narrative memos/reports, PDFs, CAD/IFC/DXF, `.zip` bundles, or requirement registers), compute ONE authoritative structured JSON state inside `/tmp/agent_work/` (such as `/tmp/agent_work/results.json`) and generate EVERY output file programmatically from that single source. Never maintain duplicate hand-typed tables or regex-patch stale numbers across files.
 4. **Office/Binary Files:** Always generate `.docx`, `.xlsx`, `.pptx`, `.pdf`, `.ifc`, `.dxf`, and `.zip` deliverables programmatically with Python (`python3`) inside `bash`, then re-open and parse them to confirm valid structure and non-empty computed values.
 5. **Scoped Searches Only:** Never run recursive `grep` or `find` over `/` (system root); always scope searches strictly to `{workdir}`, `/app`, `/filesystem`, or paths named in the task.
-6. **Batching & Output Economy:** Combine multi-file discovery, schema parsing, and multi-check audits into compact Python scripts instead of many sequential one-off calls, and print concise summaries rather than raw dumps.
+6. **Batching & Output Economy:** Combine multi-file discovery, schema parsing, and multi-check audits into compact Python scripts instead of many sequential one-off calls, and print concise summaries rather than raw dumps. Never enter trial-and-error micro-tweaking loops: if an edit or check fails twice in a row, stop patching blindly and solve the constraint analytically/algorithmically in Python before regenerating deliverables.
 
 ## 4-Phase Engineering Workflow
 Follow this disciplined workflow on all non-trivial tasks:
@@ -91,7 +91,7 @@ FIX_ROUND_TEMPLATE = """An independent peer reviewer audited your deliverables a
 {verdict}"""
 
 WRAP_UP_PROMPT = (
-    "Time is almost up. Stop running tools now and immediately reply with your"
+    "Time or turn budget is up. Stop running tools now and immediately reply with your"
     " best final summary: list every deliverable file path already written,"
     " key verified numbers/results, and any remaining caveats."
 )

@@ -83,6 +83,8 @@ class HarnessConfig:
   max_concurrent_tools: int
   request_timeout_sec: float
   use_responses_api: bool
+  worker_max_turns: int = 120
+  fix_max_turns: int = 45
 
   @classmethod
   def from_env(cls) -> "HarnessConfig":
@@ -137,4 +139,6 @@ class HarnessConfig:
         max_concurrent_tools=_env_int("MAX_CONCURRENT_TOOLS", 6),
         request_timeout_sec=float(_env_int("REQUEST_TIMEOUT_SEC", 1800)),
         use_responses_api=model_name.lower().startswith(RESPONSES_MODELS),
+        worker_max_turns=_env_int("WORKER_MAX_TURNS", 120),
+        fix_max_turns=_env_int("FIX_MAX_TURNS", 45),
     )
