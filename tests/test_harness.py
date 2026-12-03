@@ -1578,3 +1578,88 @@ def test_prompts_v16_narrative_and_followup_guards(monkeypatch: pytest.MonkeyPat
   assert "Start directly by checking each prior defect" in prompts.VERIFIER_FOLLOWUP_USER_TEMPLATE
 
 
+@pytest.mark.asyncio
+async def test_mcp_lazy_summary_lists_all_app_groups_and_read_examples(
+    tmp_path: pathlib.Path,
+) -> None:
+  app_prefixes = [
+      "mail",
+      "wiki",
+      "openproject",
+      "calendar",
+      "mysql",
+      "nextcloud",
+      "filesystem",
+      "pdfs",
+      "excel",
+      "word",
+      "powerpoint",
+      "freecad",
+  ]
+  catalog: list[dict[str, Any]] = []
+  for app in app_prefixes:
+    catalog.extend([
+        {
+            "name": f"{app}_create_item",
+            "description": f"Create {app} record",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": f"{app}_update_item",
+            "description": f"Update {app} record",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": f"{app}_list_items" if app in ("mail", "calendar", "openproject", "filesystem")
+            else (f"{app}_search_pages" if app in ("wiki", "nextcloud") else f"{app}_get_item"),
+            "description": f"Inspect {app} records",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ])
+
+  async def handler(url: str, method: str, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+    req = json.loads(body.decode())
+    m = req["method"]
+    if m == "notifications/initialized":
+      return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+    res = (
+        {"protocolVersion": "2025-06-18", "capabilities": {}}
+        if m == "initialize"
+        else {"tools": catalog}
+    )
+    return {
+        "status": 200,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode(),
+        "truncated": False,
+    }
+
+  sess = FakeSession(tmp_path, mcp_servers=[{"name": "apps", "url": "http://127.0.0.1:8000/mcp/"}])
+  sess.http_handler = handler
+  mgr = mcp.MCPManager(sess, direct_max_tools=30, direct_max_chars=15000)
+  note = await mgr.connect()
+  assert mgr.direct_mode is False
+  assert "MUST query every relevant application" in note
+  for app in app_prefixes:
+    assert f"{app}(3," in note
+  assert "e.g. mail_list_items" in note
+  assert "e.g. wiki_search_pages" in note
+  assert "e.g. mysql_get_item" in note
+
+
+def test_prompts_v17_mcp_and_epistemic_guards() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+
+  assert "MUST" in mcp.LAZY_PROMPT_TEMPLATE
+  assert "query every mounted MCP application" in worker
+  assert "Strict Evidence & Epistemic Discipline" in worker
+  assert "**inconclusive**" in worker
+
+  assert "Check Governing Sources, MCP Apps & Visual Drawings" in verifier
+  assert "independently query all mounted MCP applications" in verifier
+  assert "**inconclusive**" in verifier
+
+

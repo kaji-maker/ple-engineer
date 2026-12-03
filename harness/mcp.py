@@ -36,6 +36,7 @@ LAZY_PROMPT_TEMPLATE = """
 ## Task MCP Tools (On-Demand Discovery)
 The task exposes {total_tools} local application tools across {server_count} server(s). To preserve prompt efficiency, schemas are loaded on demand:
 {server_summary}
+IMPORTANT: When local MCP apps (e.g., mail, wiki, project/issue trackers, calendars, databases, cloud drives) are mounted, critical governing updates, correspondence, directives, study records, or data gaps often exist ONLY inside those apps and NOT in `/filesystem/`. You MUST query every relevant application via `mcp_find` + `mcp_call` before drawing conclusions.
 Use `mcp_find(query=..., server=...)` to search for tools and view their JSON parameter schemas, then `mcp_call(tool=..., arguments=...)` to invoke them."""
 
 
@@ -155,23 +156,29 @@ class MCPManager:
     )
 
   def _format_server_summary(self) -> str:
-    """Builds a compact per-server capability summary without dumping all names."""
+    """Builds a compact per-server capability summary covering up to 24 app groups."""
+    read_keywords = ("list", "search", "get", "read", "query", "find")
     lines = []
     for server in self.servers:
-      prefixes: dict[str, int] = {}
-      samples: list[str] = []
-      for idx, tool in enumerate(server.tools):
-        fq = f"{server.name}__{tool['name']}"
-        if idx < 5:
-          samples.append(tool["name"])
+      grouped: dict[str, list[str]] = {}
+      for tool in server.tools:
         prefix = tokenize_identifier(tool["name"])[:1]
         key = prefix[0] if prefix else "misc"
-        prefixes[key] = prefixes.get(key, 0) + 1
-      top_groups = sorted(prefixes.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
-      group_str = ", ".join(f"{k}({v})" for k, v in top_groups)
+        grouped.setdefault(key, []).append(tool["name"])
+
+      top_groups = sorted(
+          grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])
+      )[:24]
+      parts = []
+      for key, names in top_groups:
+        rep = next(
+            (n for kw in read_keywords for n in names if kw in n.lower()),
+            names[0],
+        )
+        parts.append(f"{key}({len(names)}, e.g. {rep})")
       lines.append(
-          f"- `{server.name}` ({len(server.tools)} tools; groups: {group_str}; "
-          f"examples: {', '.join(samples)})"
+          f"- `{server.name}` ({len(server.tools)} tools across"
+          f" {len(grouped)} groups: {'; '.join(parts)})"
       )
     return "\n".join(lines)
 
