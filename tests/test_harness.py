@@ -987,8 +987,9 @@ async def test_run_agent_loop_max_turns_wrap_up(
   (tmp_path / "spec.txt").write_text("ASD 2021")
   cfg = config.HarnessConfig.from_env()
   assert cfg.compact_at_tokens == 180000
-  assert cfg.verifier_max_turns == 35
-  assert cfg.verifier_followup_max_turns == 20
+  assert cfg.max_verify_rounds == 2
+  assert cfg.verifier_max_turns == 30
+  assert cfg.verifier_followup_max_turns == 15
 
   class TurnCapLLM:
     def __init__(self) -> None:
@@ -1349,9 +1350,14 @@ def test_prompts_v13_3d_clash_guards() -> None:
 
   assert "ALL pairs of distinct solid elements" in worker
   assert "same-service" in worker
+  assert "positive separation gap" in worker
+  assert "ifcopenshell.geom.tree" in worker
+  assert "Batching & Output Economy" in worker
   assert "solid extents rather than centerlines" in worker
 
-  assert "all-pairs 3D solid/mesh clash checks" in verifier
+  assert "3D mesh/BVH clash checks" in verifier
+  assert "0 mm` flush contacts" in verifier
+  assert "ifcopenshell.geom.tree" in verifier
   assert "3D solid-extent clearance checks" in verifier
 
 
