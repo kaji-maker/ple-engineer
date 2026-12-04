@@ -1663,3 +1663,19 @@ def test_prompts_v17_mcp_and_epistemic_guards() -> None:
   assert "**inconclusive**" in verifier
 
 
+def test_prompts_v18_source_existence_and_anti_hallucination_guards() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+
+  assert "Evidence & Data-Gap Ledger" in worker
+  assert "absent or non-binding" in worker
+  assert "does not appear verbatim in an observed file or MCP response" in worker
+  assert "approximate/informational maps or planning estimates" in worker
+
+  assert "Source-Existence Audit" in verifier
+  assert "fabricated, extrapolated, or unsupported claim" in verifier
+  assert "VERDICT: FAIL" in verifier
+
+
