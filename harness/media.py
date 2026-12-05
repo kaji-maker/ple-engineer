@@ -294,11 +294,13 @@ def parse_pages(total):
 rendered = []
 texts = []
 total = None
+cropped = False
 try:
     import fitz
     doc = fitz.open(cfg["pdf_path"])
     total = doc.page_count
     sel = parse_pages(total)
+    cropped = bool(crop)
     for p in sel:
         page = doc.load_page(p - 1)
         r = page.rect
@@ -319,6 +321,6 @@ except ImportError:
             subprocess.run(["pdftoppm", "-png", "-r", str(dpi), "-f", str(p), "-l", str(p), "-singlefile", cfg["pdf_path"], base], check=False)
             if os.path.exists(base + ".png"):
                 rendered.append((p, base + ".png"))
-print(json.dumps({{"total": total, "rendered": rendered, "text": "\\n\\n".join(texts)}}))
+print(json.dumps({{"total": total, "cropped": cropped, "rendered": rendered, "text": "\\n\\n".join(texts)}}))
 """
   return f"python3 -c {shlex.quote(script)}"

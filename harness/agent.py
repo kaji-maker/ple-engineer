@@ -46,9 +46,15 @@ def is_verifier_pass(verdict: str) -> bool:
   stripped = (verdict or "").strip()
   if not stripped:
     return True
+  non_quoted_lines = [
+      ln for ln in stripped.splitlines() if not ln.lstrip().startswith(">")
+  ]
+  cleaned = "\n".join(non_quoted_lines).strip()
+  if not cleaned:
+    return False
   verdicts = re.findall(
-      r"^\s*(?:[*_#>`\-\s])*VERDICT\s*:\s*(PASS|FAIL)\b",
-      stripped,
+      r"^\s*(?:[*_#`\-\s])*VERDICT\s*:\s*(PASS|FAIL)\b",
+      cleaned,
       re.I | re.M,
   )
   if verdicts:
@@ -56,7 +62,10 @@ def is_verifier_pass(verdict: str) -> bool:
     if "FAIL" in upper:
       return False
     return upper[-1] == "PASS"
-  first_line = stripped.splitlines()[0].strip("*_` .:\t").upper()
+  first_non_empty = next(
+      (ln for ln in non_quoted_lines if ln.strip()), ""
+  )
+  first_line = first_non_empty.strip("*_` .:\t").upper()
   return first_line in ("PASS", "VERDICT: PASS", "VERDICT PASS")
 
 
@@ -108,8 +117,10 @@ async def run_agent_loop(
   last_sig: tuple[tuple[str, str], ...] | None = None
   repeat_streak = 0
   error_streak = 0
+  compact_cooldown = 0
 
   while True:
+    compact_cooldown = max(0, compact_cooldown - 1)
     left = session.time_left()
     if (left is not None and left < reserve_sec) or (
         max_turns is not None and turns >= max_turns
@@ -126,7 +137,7 @@ async def run_agent_loop(
       )
       return summary, tool_calls_count
 
-    if prompt_tokens > llm.compact_threshold():
+    if prompt_tokens > llm.compact_threshold() and compact_cooldown == 0:
       changed, new_est = await compact_messages(
           messages,
           llm,
@@ -137,8 +148,11 @@ async def run_agent_loop(
           force=False,
           tools=schemas,
       )
-      if changed:
+      if changed and new_est <= int(llm.compact_threshold() * 0.85):
         prompt_tokens = new_est
+        compact_cooldown = 3
+      else:
+        compact_cooldown = 6
 
     try:
       reply: ModelReply = await llm.complete(
@@ -291,12 +305,12 @@ async def _wrap_up(
   fallback = session.final_message if record_final else ""
   if left is not None and left < 6:
     return (head.strip() or fallback)
-  messages.append({"role": "user", "content": wrap_up_prompt})
+  wrap_messages = list(messages) + [{"role": "user", "content": wrap_up_prompt}]
   wrap_reserve = 0.0 if left is None else max(2.0, left - min(180.0, max(10.0, left * 0.5)))
   try:
     reply = await llm.complete(
         system_prompt=system_prompt,
-        messages=messages,
+        messages=wrap_messages,
         tools=schemas,
         session=session,
         tool_choice="none",
@@ -307,7 +321,7 @@ async def _wrap_up(
     if not text and schemas:
       left_retry = session.time_left()
       if left_retry is None or left_retry > 10:
-        messages.append({
+        wrap_messages.append({
             "role": "user",
             "content": "Reply now in plain text only without tool calls.",
         })
@@ -318,7 +332,7 @@ async def _wrap_up(
         )
         reply_retry = await llm.complete(
             system_prompt=system_prompt,
-            messages=messages,
+            messages=wrap_messages,
             tools=[],
             session=session,
             tool_choice="auto",
@@ -328,6 +342,8 @@ async def _wrap_up(
         text = (head + reply_retry.text).strip()
     if record_final and text:
       session.final_message = text
+      if not messages or messages[-1].get("role") != "assistant":
+        messages.append({"role": "assistant", "text": text, "tool_calls": []})
     return text or fallback
   except Exception as exc:  # pylint: disable=broad-exception-caught
     await session.log(f"wrap_up failed: {type(exc).__name__}: {str(exc)[:200]}")

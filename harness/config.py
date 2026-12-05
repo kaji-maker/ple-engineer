@@ -42,6 +42,11 @@ def _env_int(name: str, default: int) -> int:
   return int(raw.strip())
 
 
+def default_max_output_tokens(model_name: str) -> int:
+  """Returns default max output token limit (`65536` for Gemini models)."""
+  return 65536 if "gemini" in model_name.lower() else 32000
+
+
 def default_openai_effort(model_name: str, override: str | None = None) -> str | None:
   """Returns the appropriate OpenAI `reasoning_effort` value for `model_name`."""
   if override:
@@ -123,7 +128,9 @@ class HarnessConfig:
         anthropic_api_key=anthropic_api_key,
         reasoning_effort_override=effort_override,
         openai_effort=default_openai_effort(model_name, effort_override),
-        max_output_tokens=_env_int("MAX_OUTPUT_TOKENS", 32000),
+        max_output_tokens=_env_int(
+            "MAX_OUTPUT_TOKENS", default_max_output_tokens(model_name)
+        ),
         compact_at_tokens=_env_int("COMPACT_AT_TOKENS", 180000),
         enable_verifier=_env_bool("ENABLE_VERIFIER", True),
         max_verify_rounds=_env_int("MAX_VERIFY_ROUNDS", 2),

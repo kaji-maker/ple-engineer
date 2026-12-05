@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 import math
@@ -109,12 +110,33 @@ class MCPManager:
 
   async def connect(self) -> str:
     """Connects to all configured MCP servers and returns prompt guidance text."""
+    retry_delays = (2.0, 5.0)
     for spec in self.session.mcp_servers:
-      client = _MCPServerClient(self.session, spec)
-      try:
-        await client.start()
-      except (taskbridge.TaskError, taskbridge.MCPError, RuntimeError, ValueError) as exc:
-        await self.session.log(f"MCP server {client.name} unavailable: {exc}")
+      client: _MCPServerClient | None = None
+      server_name = str(spec.get("name") or "mcp")
+      last_exc: Exception | None = None
+      for attempt in range(len(retry_delays) + 1):
+        candidate = _MCPServerClient(self.session, spec)
+        try:
+          await candidate.start()
+          client = candidate
+          break
+        except (taskbridge.Cancelled, asyncio.CancelledError):
+          raise
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          last_exc = exc
+          if attempt < len(retry_delays):
+            delay = retry_delays[attempt]
+            await self.session.log(
+                f"MCP server {server_name} connect attempt {attempt + 1} failed"
+                f" ({type(exc).__name__}: {exc}); retrying in {delay:.0f}s"
+            )
+            await asyncio.sleep(delay)
+      if client is None:
+        await self.session.log(
+            f"MCP server {server_name} unavailable after"
+            f" {len(retry_delays) + 1} attempts: {last_exc}"
+        )
         continue
       self.servers.append(client)
       for tool in client.tools:

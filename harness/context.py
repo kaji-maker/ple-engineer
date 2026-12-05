@@ -43,6 +43,10 @@ def estimate_tokens(messages: list[dict[str, Any]], system_prompt: str = "") -> 
         image_tokens += 1500 * len(item.get("images") or [])
     elif role == "assistant":
       total_chars += len(str(msg.get("text") or ""))
+      total_chars += len(str(msg.get("reasoning") or ""))
+      for blk in msg.get("anthropic_blocks") or []:
+        if isinstance(blk, dict) and blk.get("type") == "thinking":
+          total_chars += len(str(blk.get("thinking") or ""))
       total_chars += len(json.dumps(msg.get("tool_calls") or []))
     else:
       total_chars += len(str(msg.get("content") or ""))
@@ -159,6 +163,9 @@ async def compact_messages(
   Tier 2: Summarize older middle turns via LLM handoff memo if still large.
   Tier 3 (when `force=True` fails Tiers 1-2): Shrink unread outputs.
   """
+  pre_est = max(1, estimate_tokens(messages, system_prompt))
+  scale = min(4.0, max(1.0, prompt_tokens / pre_est)) if prompt_tokens > 0 else 1.0
+
   changed = False
   keep_imgs = 1 if force else config.keep_recent_image_turns
   dropped_imgs = drop_stale_images(messages, keep_recent_turns=keep_imgs)
@@ -174,11 +181,11 @@ async def compact_messages(
     await session.log(f"context: trimmed {trimmed} old tool result(s)")
 
   est = estimate_tokens(messages, system_prompt)
+  projected = int(est * scale)
   threshold = llm.compact_threshold()
-  if changed and not force and est <= threshold:
-    return True, est
-  if force and changed and est <= threshold * 0.85:
-    return True, est
+  target = int(threshold * (0.65 if force else 0.70))
+  if changed and projected <= target:
+    return True, projected
 
   # Tier 2: Summarize earlier middle turns while keeping initial prompt and last ~4 turns.
   if len(messages) >= 8:
@@ -216,7 +223,7 @@ async def compact_messages(
           await session.log(
               f"context: condensed {cut - 1} earlier turn(s) into handoff memo"
           )
-          return True, new_est
+          return True, int(new_est * min(scale, 1.5))
       except Exception as exc:  # pylint: disable=broad-exception-caught
         await session.log(f"context: summarization skipped ({str(exc)[:200]})")
 
@@ -228,4 +235,4 @@ async def compact_messages(
           f"context: trimmed {unread_trimmed} unread result(s) after overflow"
       )
 
-  return changed, estimate_tokens(messages, system_prompt)
+  return changed, int(estimate_tokens(messages, system_prompt) * scale)

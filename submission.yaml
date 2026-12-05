@@ -19,7 +19,7 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "32000"
+  MAX_OUTPUT_TOKENS: "65536"
   COMPACT_AT_TOKENS: "180000"
   WORKER_MAX_TURNS: "120"
   FIX_MAX_TURNS: "45"

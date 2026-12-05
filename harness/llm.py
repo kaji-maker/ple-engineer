@@ -389,16 +389,34 @@ class LLMClient:
       tools: list[dict[str, Any]] | None = None,
   ) -> str:
     """Runs a tool-disabled compaction summarization call."""
-    reply = await self.complete(
+    active_tools = tools if tools is not None else self._last_tools
+    try:
+      reply = await self.complete(
+          system_prompt=system_prompt,
+          messages=messages,
+          tools=active_tools,
+          session=session,
+          tool_choice="none",
+          reserve_sec=float(self.config.finish_margin_sec),
+          allow_compaction=False,
+      )
+      if reply.text.strip() or not active_tools:
+        return reply.text
+    except (taskbridge.Cancelled, asyncio.CancelledError, OutOfTimeError):
+      raise
+    except Exception:  # pylint: disable=broad-exception-caught
+      if not active_tools:
+        raise
+    reply_retry = await self.complete(
         system_prompt=system_prompt,
         messages=messages,
-        tools=tools if tools is not None else self._last_tools,
+        tools=[],
         session=session,
-        tool_choice="none",
+        tool_choice="auto",
         reserve_sec=float(self.config.finish_margin_sec),
         allow_compaction=False,
     )
-    return reply.text
+    return reply_retry.text
 
   async def complete(
       self,
@@ -1026,13 +1044,31 @@ class LLMClient:
       self, system_prompt: str, messages: list[dict[str, Any]]
   ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+
+    def _to_parts(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+      if isinstance(content, list):
+        return list(content)
+      return [{"type": "text", "text": content}] if content else []
+
+    def push_user(content: str | list[dict[str, Any]]) -> None:
+      if out and out[-1].get("role") == "user":
+        prev = out[-1]["content"]
+        if isinstance(prev, str) and isinstance(content, str):
+          merged = "\n\n".join(p for p in (prev, content) if p)
+          out[-1] = {"role": "user", "content": merged}
+        else:
+          parts = _to_parts(prev) + _to_parts(content)
+          out[-1] = {"role": "user", "content": parts or ""}
+      else:
+        out.append({"role": "user", "content": content})
+
     for msg in messages:
       role = msg.get("role")
       if role == "user":
         imgs = msg.get("images") or []
         text = str(msg.get("content") or "")
         if not imgs:
-          out.append({"role": "user", "content": text})
+          push_user(text)
         else:
           parts: list[dict[str, Any]] = []
           if text:
@@ -1044,7 +1080,7 @@ class LLMClient:
                     "url": f"data:{img['mime_type']};base64,{img['base64']}"
                 },
             })
-          out.append({"role": "user", "content": parts})
+          push_user(parts)
       elif role == "assistant":
         extra = dict(msg.get("openai_extra") or {})
         turn: dict[str, Any] = {
@@ -1091,7 +1127,7 @@ class LLMClient:
                     "url": f"data:{img['mime_type']};base64,{img['base64']}"
                 },
             })
-          out.append({"role": "user", "content": img_parts})
+          push_user(img_parts)
     return out
 
   @staticmethod
@@ -1130,7 +1166,30 @@ class LLMClient:
             "output": m["content"],
         })
       elif m["role"] != "assistant":
-        items.append({"role": m["role"], "content": m["content"]})
+        content = m["content"]
+        if isinstance(content, list):
+          resp_parts: list[dict[str, Any]] = []
+          for part in content:
+            if not isinstance(part, dict):
+              continue
+            ptype = part.get("type")
+            if ptype == "text":
+              resp_parts.append({
+                  "type": "input_text",
+                  "text": str(part.get("text") or ""),
+              })
+            elif ptype == "image_url":
+              img_obj = part.get("image_url")
+              url = (
+                  img_obj.get("url", "")
+                  if isinstance(img_obj, dict)
+                  else str(img_obj or "")
+              )
+              resp_parts.append({"type": "input_image", "image_url": url})
+            else:
+              resp_parts.append(part)
+          content = resp_parts
+        items.append({"role": m["role"], "content": content})
       elif "output_items" in m:
         calls = iter(m.get("tool_calls") or [])
         for item in m["output_items"]:

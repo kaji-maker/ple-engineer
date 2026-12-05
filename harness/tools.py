@@ -104,8 +104,9 @@ BUILTIN_TOOLS: list[dict[str, Any]] = [
     _tool_def(
         "view_image",
         "Visually inspect a raster image (PNG/JPEG/GIF/WEBP) in the task"
-        " container. Supports optional normalized crop=[x0, y0, x1, y1] in"
-        " [0, 1] to zoom into dense regions.",
+        " container (automatically falls back to page 1 for PDFs; use"
+        " inspect_pdf for multi-page PDFs). Supports optional normalized"
+        " crop=[x0, y0, x1, y1] in [0, 1] to zoom into dense regions.",
         ["path"],
         path={"type": "string"},
         max_dim={
@@ -362,12 +363,37 @@ class ToolExecutor:
       if "10 MB" not in str(exc):
         raise
       end_line = start_line + max_lines - 1
-      res = await self.session.exec(
-          f"nl -ba {shlex.quote(resolved)} | sed -n '{start_line},{end_line}p'",
-          60,
+      script = (
+          "import sys\n"
+          f"p = {resolved!r}\n"
+          "with open(p, 'rb') as fh:\n"
+          "  head = fh.read(8192)\n"
+          "if head.startswith(b'%PDF-'): print('__PLE_PDF__'); sys.exit(0)\n"
+          "if head.startswith((b'\\x89PNG\\r\\n\\x1a\\n', b'\\xff\\xd8\\xff', b'GIF87a', b'GIF89a')) or (head[:4] == b'RIFF' and head[8:12] == b'WEBP'):\n"
+          "  print('__PLE_IMG__'); sys.exit(0)\n"
+          "if head.startswith((b'PK\\x03\\x04', b'PK\\x05\\x06')) or b'\\x00' in head:\n"
+          "  print('__PLE_BIN__'); sys.exit(0)\n"
+          "with open(p, 'r', encoding='utf-8', errors='replace') as fh:\n"
+          "  for idx, line in enumerate(fh, 1):\n"
+          f"    if idx > {end_line}: break\n"
+          f"    if idx >= {start_line}: sys.stdout.write(f'{{idx}}: {{line}}')\n"
       )
+      res = await self.session.exec(f"python3 -c {shlex.quote(script)}", 60)
       if res["exit_code"] != 0:
         return ToolOutput(text=f"error: failed to read large file {path}: {res['output']}")
+      out_text = res["output"].strip()
+      if out_text == "__PLE_PDF__":
+        return ToolOutput(
+            text=f"{path} is a large PDF (>10 MB). Use inspect_pdf(path={path!r}, pages='1-3', dpi=150) to inspect it."
+        )
+      if out_text == "__PLE_IMG__":
+        return ToolOutput(
+            text=f"{path} is a large raster image (>10 MB). Use view_image(path={path!r}) to inspect it visually."
+        )
+      if out_text == "__PLE_BIN__":
+        return ToolOutput(
+            text=f"{path} is a large binary/archive file (>10 MB); inspect it via bash (python3, unzip -l, file, etc.)."
+        )
       return ToolOutput(
           text=f"{path} (large file slice lines {start_line}-{end_line}):\n{res['output']}"
       )
@@ -555,7 +581,9 @@ class ToolExecutor:
       ]
       for pno, png_path in payload.get("rendered") or []:
         png_bytes = await self.session.read_file(png_path)
-        b64, mime, info = media.prepare_image_bytes(png_bytes)
+        b64, mime, info = media.prepare_image_bytes(
+            png_bytes, crop=None if payload.get("cropped") else crop
+        )
         images.append(
             {"base64": b64, "mime_type": mime, "label": f"{path}:p{pno}"}
         )

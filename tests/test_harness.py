@@ -1775,5 +1775,291 @@ def test_prompts_v20_bvh_clearance_rederivation_and_physical_trace_guards() -> N
   assert "3D/temporal constructability" in verifier
 
 
+@pytest.mark.asyncio
+async def test_compaction_calibration_escalates_and_cooldown_prevents_cache_bust(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+  cfg = config.HarnessConfig.from_env()
+  sess = FakeSession(tmp_path)
+  summarize_calls = 0
+
+  class CalibratedLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+
+    def compact_threshold(self) -> int:
+      return 1000
+
+    async def summarize(self, system_prompt, msgs, s, tools=None) -> str:
+      nonlocal summarize_calls
+      summarize_calls += 1
+      return "Handoff memo: deliverable /app/out.csv generated cleanly."
+
+  # Build 8+ turns whose local text est (~650) underestimates real prompt_tokens (2000),
+  # and only 1 trimmable result so Tier 1 leaves projected tokens > 0.70 * 1000.
+  history: list[dict[str, Any]] = [{"role": "user", "content": "Initial instruction"}]
+  for i in range(5):
+    history.append({
+        "role": "assistant",
+        "text": f"Step {i}",
+        "tool_calls": [{"id": f"c{i}", "name": "read_file", "arguments": {}, "raw_arguments": "{}"}],
+        "reasoning": "R" * 400,
+    })
+    history.append({
+        "role": "tool_results",
+        "results": [{
+            "tool_call_id": f"c{i}",
+            "name": "read_file",
+            "content": "Y" * (900 if i == 0 else 100),
+            "images": [],
+        }],
+    })
+
+  changed, new_est = await context.compact_messages(
+      history, CalibratedLLM(), "Sys", sess, cfg, prompt_tokens=2000, force=False
+  )
+  assert changed is True
+  assert summarize_calls == 1
+  assert "Engineering Handoff Notes" in history[1]["content"]
+
+  # Now test run_agent_loop compaction cooldown prevents every-turn cache busting.
+  compact_attempts = 0
+
+  class HighTokenLoopLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+      self.turn = 0
+
+    def compact_threshold(self) -> int:
+      return 100
+
+    async def summarize(self, system_prompt, msgs, s, tools=None) -> str:
+      nonlocal compact_attempts
+      compact_attempts += 1
+      return ""
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      self.turn += 1
+      if self.turn <= 4:
+        return llm.ModelReply(
+            tool_calls=[{
+                "id": f"t{self.turn}",
+                "name": "bash",
+                "arguments": {"command": f"echo step {self.turn}"},
+                "raw_arguments": json.dumps({"command": f"echo step {self.turn}"}),
+            }],
+            finish_reason="tool_calls",
+            input_tokens=500,  # stays > compact_threshold(100) every turn
+        )
+      return llm.ModelReply(text="Done cleanly.", finish_reason="stop", input_tokens=500)
+
+  async def fake_compact(*args, **kwargs):
+    nonlocal compact_attempts
+    compact_attempts += 1
+    return False, 500
+
+  monkeypatch.setattr(agent, "compact_messages", fake_compact)
+  ex = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  out, _ = await agent.run_agent_loop(
+      sess,
+      HighTokenLoopLLM(),
+      ex,
+      "Sys",
+      [{"role": "user", "content": "X" * 800}],
+      read_only=False,
+      reserve_sec=60.0,
+      record_final=True,
+  )
+  assert out == "Done cleanly."
+  # Compacted once on turn 1, then cooled down for turns 2..5 instead of busting cache 5 times.
+  assert compact_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_wrap_up_does_not_pollute_worker_messages_before_fix_round(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gemini-3.8-flash")
+  (tmp_path / "f.txt").write_text("ok")
+  cfg = config.HarnessConfig.from_env()
+
+  class WrapUpCheckLLM:
+    def __init__(self) -> None:
+      self.config = cfg
+
+    def compact_threshold(self) -> int:
+      return 180_000
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        session: FakeSession,
+        tool_choice: str = "auto",
+        reserve_sec: float | None = None,
+        head: str | None = None,
+        allow_compaction: bool = True,
+    ) -> llm.ModelReply:
+      if tool_choice == "none":
+        return llm.ModelReply(text="Baseline deliverables written to /app/out.csv.", finish_reason="stop")
+      return llm.ModelReply(
+          tool_calls=[{
+              "id": "r1",
+              "name": "read_file",
+              "arguments": {"path": "f.txt"},
+              "raw_arguments": '{"path":"f.txt"}',
+          }],
+          finish_reason="tool_calls",
+      )
+
+  sess = FakeSession(tmp_path)
+  ex = tools.ToolExecutor(sess, mcp.MCPManager(sess))
+  worker_messages: list[dict[str, Any]] = [{"role": "user", "content": "Solve engineering task"}]
+  summary, calls = await agent.run_agent_loop(
+      sess,
+      WrapUpCheckLLM(),
+      ex,
+      "Worker system",
+      worker_messages,
+      read_only=False,
+      reserve_sec=60.0,
+      record_final=True,
+      max_turns=1,
+  )
+  assert calls == 1
+  assert "Baseline deliverables" in summary
+  # Dead wrap-up prompt must NEVER remain inside worker_messages.
+  assert all("Stop running tools now" not in str(m.get("content") or "") for m in worker_messages)
+  # Clean assistant summary turn appended at tail so Fix Round 1 sees valid role alternation.
+  assert worker_messages[-1]["role"] == "assistant"
+  assert "Baseline deliverables" in worker_messages[-1]["text"]
+
+
+def test_is_verifier_pass_ignores_blockquoted_prior_fail() -> None:
+  assert agent.is_verifier_pass("VERDICT: PASS\n\nResolved prior issue:\n> VERDICT: FAIL\n> 1. Fixed gap.") is True
+  assert agent.is_verifier_pass("VERDICT: FAIL\n> VERDICT: PASS\n1. Still broken.") is False
+  assert agent.is_verifier_pass("> VERDICT: PASS") is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_connect_retries_transient_oserror(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  attempts = 0
+
+  async def no_sleep(_sec: float) -> None:
+    return None
+
+  monkeypatch.setattr(mcp.asyncio, "sleep", no_sleep)
+
+  async def flaky_handler(url: str, method: str, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+    nonlocal attempts
+    req = json.loads(body.decode())
+    m = req["method"]
+    if m == "initialize":
+      attempts += 1
+      if attempts < 3:
+        raise OSError("temporary socket reset during container warmup")
+      res: Any = {"protocolVersion": "2025-06-18", "capabilities": {}}
+    elif m == "notifications/initialized":
+      return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+    else:
+      res = {"tools": [{"name": "ping", "description": "Ping server", "inputSchema": {"type": "object", "properties": {}}}]}
+    return {
+        "status": 200,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}).encode(),
+        "truncated": False,
+    }
+
+  sess = FakeSession(tmp_path, mcp_servers=[{"name": "bim", "url": "http://127.0.0.1:8000/mcp/"}])
+  sess.http_handler = flaky_handler
+  mgr = mcp.MCPManager(sess)
+  note = await mgr.connect()
+  assert attempts == 3
+  assert "bim__ping" in mgr.tools_by_name
+  assert "Task MCP Tools" in note
+
+
+def test_openai_merges_adjacent_user_messages_and_responses_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv("MODEL_NAME", "gpt-6")
+  cfg = config.HarnessConfig.from_env()
+  client = llm.LLMClient(cfg, openai_client=object())
+  b64 = base64.b64encode(make_png_bytes(16, 16)).decode()
+  canonical = [
+      {"role": "user", "content": "Initial question"},
+      {"role": "assistant", "text": "", "tool_calls": [{"id": "c1", "name": "view_image", "raw_arguments": "{}"}]},
+      {
+          "role": "tool_results",
+          "results": [{
+              "tool_call_id": "c1",
+              "name": "view_image",
+              "content": "Image loaded",
+              "images": [{"base64": b64, "mime_type": "image/png", "label": "p.png"}],
+          }],
+      },
+      {"role": "user", "content": "Follow-up prompt"},
+  ]
+  oai_msgs = client._to_openai_messages("System", canonical)
+  # Tool image turn + following user prompt merged into one valid user turn.
+  assert [m["role"] for m in oai_msgs] == ["system", "user", "assistant", "tool", "user"]
+  assert any(isinstance(p, dict) and p.get("type") == "image_url" for p in oai_msgs[4]["content"])
+  assert any(isinstance(p, dict) and p.get("text") == "Follow-up prompt" for p in oai_msgs[4]["content"])
+
+  resp_items = client._to_responses_input(oai_msgs)
+  user_tail = resp_items[-1]["content"]
+  assert any(p.get("type") == "input_image" and isinstance(p.get("image_url"), str) for p in user_tail)
+  assert any(p.get("type") == "input_text" and p.get("text") == "Follow-up prompt" for p in user_tail)
+
+
+def test_config_gemini_default_max_output_65536(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.delenv("MAX_OUTPUT_TOKENS", raising=False)
+  assert config.default_max_output_tokens("gemini-4-neon") == 65536
+  assert config.default_max_output_tokens("claude-opus-5-5") == 32000
+
+  monkeypatch.setenv("MODEL_NAME", "gemini-4-neon")
+  cfg = config.HarnessConfig.from_env()
+  assert cfg.max_output_tokens == 65536
+
+
+def test_prompts_v21_connectivity_dxf_convergence_and_round2_gating() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+  followup = prompts.VERIFIER_FOLLOWUP_USER_TEMPLATE
+
+  assert "Single-Connected-Component Topology Check" in worker
+  assert "1 single connected component" in worker
+  assert "2D/DXF Overlap Audit" in worker
+  assert "solver convergence residuals" in worker
+
+  assert "Single-Component Connectivity" in verifier
+  assert "1 single connected component per routed service" in verifier
+  assert "solver convergence residuals" in verifier
+  assert "2D/DXF Overlaps" in verifier
+
+  assert "Follow-up Gating Rule" in followup
+  assert "[MISSING_DELIVERABLE]" in followup
+  assert "minor formatting or style nitpicks" in followup
+
+
+
 
 
