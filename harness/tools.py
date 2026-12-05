@@ -307,16 +307,9 @@ class ToolExecutor:
         out = await self.mcp.call(name, args)
       else:
         out = ToolOutput(text=f"error: unknown tool {name!r}")
-    except taskbridge.Cancelled:
+    except (taskbridge.Cancelled, asyncio.CancelledError):
       raise
-    except (
-        taskbridge.TaskError,
-        taskbridge.MCPError,
-        KeyError,
-        TypeError,
-        ValueError,
-        RuntimeError,
-    ) as exc:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
       out = ToolOutput(text=f"error: {type(exc).__name__}: {exc}")
 
     out.text = clip_text(out.text, self.max_result_chars)
@@ -464,7 +457,34 @@ class ToolExecutor:
       self, path: str, max_dim: Any = 1600, crop: Any = None
   ) -> ToolOutput:
     resolved = self.resolve_path(path)
-    data = await self.session.read_file(resolved)
+    pdf_dpi = 250 if crop is not None else 150
+    try:
+      data = await self.session.read_file(resolved)
+    except taskbridge.TaskError as exc:
+      if "10 MB" in str(exc) and resolved.lower().endswith(".pdf"):
+        return await self._inspect_pdf(
+            path=path, pages="1", dpi=pdf_dpi, crop=crop, extract_text=False
+        )
+      raise
+    if b"%PDF-" in data[:1024]:
+      return await self._inspect_pdf(
+          path=path, pages="1", dpi=pdf_dpi, crop=crop, extract_text=False
+      )
+    if data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+      return ToolOutput(
+          text=(
+              f"Error: `{path}` is a ZIP/Office archive (PK signature), not a"
+              " raster image. Inspect it via `bash` with Python."
+          )
+      )
+    if media.detect_image_mime(data) is None:
+      return ToolOutput(
+          text=(
+              f"Error: `{path}` is not a supported raster image"
+              " (PNG/JPEG/GIF/WEBP). Use `inspect_pdf` for PDFs, `read_file`"
+              " for text, or `bash` for other binaries."
+          )
+      )
     b64, mime, info = media.prepare_image_bytes(
         data, max_dim=int(max_dim or 1600), crop=crop
     )

@@ -1679,3 +1679,68 @@ def test_prompts_v18_source_existence_and_anti_hallucination_guards() -> None:
   assert "VERDICT: FAIL" in verifier
 
 
+@pytest.mark.asyncio
+async def test_view_image_delegates_pdf_and_handles_invalid_files(
+    tmp_path: pathlib.Path,
+) -> None:
+  (tmp_path / "plan.pdf").write_bytes(make_pdf_bytes(["Drawing S-101 Foundation"]))
+  (tmp_path / "pkg.zip").write_bytes(b"PK\x03\x04fake-zip")
+  (tmp_path / "note.txt").write_text("plain text note", encoding="utf-8")
+
+  sess = FakeSession(tmp_path)
+  mgr = mcp.MCPManager(sess)
+  ex = tools.ToolExecutor(sess, mgr)
+
+  pdf_res = await ex.execute(
+      "view_image", {"path": "plan.pdf", "crop": [0.0, 0.0, 0.5, 0.5]}
+  )
+  assert len(pdf_res.images) == 1
+  assert pdf_res.images[0]["mime_type"] == "image/png"
+  assert "PDF `plan.pdf`" in pdf_res.text
+
+  zip_res = await ex.execute("view_image", {"path": "pkg.zip"})
+  assert "ZIP/Office archive" in zip_res.text
+
+  txt_res = await ex.execute("view_image", {"path": "note.txt"})
+  assert "not a supported raster image" in txt_res.text
+
+
+@pytest.mark.asyncio
+async def test_tool_executor_catches_unexpected_oserror(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  (tmp_path / "img.png").write_bytes(make_png_bytes())
+  sess = FakeSession(tmp_path)
+  mgr = mcp.MCPManager(sess)
+  ex = tools.ToolExecutor(sess, mgr)
+
+  def boom(*args: Any, **kwargs: Any) -> Any:
+    raise OSError("corrupt stream")
+
+  monkeypatch.setattr(media, "prepare_image_bytes", boom)
+  res = await ex.execute("view_image", {"path": "img.png"})
+  assert res.text == "error: OSError: corrupt stream"
+
+
+def test_prompts_v19_general_engineering_and_adversarial_verifier_guards() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+  verifier_user = prompts.VERIFIER_USER_TEMPLATE
+
+  assert "Strict PE Hold-Point Gatekeeping" in worker
+  assert "Recall-First Anti-Forfeit Rule" in worker
+  assert "In-Place Template & Guide-Document Fidelity" in worker
+  assert "Live Spreadsheet Formulas" in worker
+  assert "calculate_unit_scale" in worker
+
+  assert "Mandatory 5-Point Adversarial Audit Gate" in verifier
+  assert "Register Recall & Verbatim Fidelity Audit" in verifier
+  assert "Devil's Advocate Hold-Point Audit" in verifier
+  assert "Never issue `VERDICT: PASS` on Round 1 without actually running independent Python verification scripts" in verifier
+  assert "5 adversarial audit gates" in verifier_user
+
+
+
