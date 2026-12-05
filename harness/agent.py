@@ -46,12 +46,18 @@ def is_verifier_pass(verdict: str) -> bool:
   stripped = (verdict or "").strip()
   if not stripped:
     return True
+  verdicts = re.findall(
+      r"^\s*(?:[*_#>`\-\s])*VERDICT\s*:\s*(PASS|FAIL)\b",
+      stripped,
+      re.I | re.M,
+  )
+  if verdicts:
+    upper = [v.upper() for v in verdicts]
+    if "FAIL" in upper:
+      return False
+    return upper[-1] == "PASS"
   first_line = stripped.splitlines()[0].strip("*_` .:\t").upper()
-  if first_line in ("PASS", "VERDICT: PASS", "VERDICT PASS"):
-    return True
-  if re.search(r"^\s*VERDICT\s*:\s*PASS\b", stripped, re.I | re.M):
-    return True
-  return False
+  return first_line in ("PASS", "VERDICT: PASS", "VERDICT PASS")
 
 
 def _batch_signature(tool_calls: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:

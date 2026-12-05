@@ -1743,4 +1743,37 @@ def test_prompts_v19_general_engineering_and_adversarial_verifier_guards() -> No
   assert "5 adversarial audit gates" in verifier_user
 
 
+def test_is_verifier_pass_markdown_and_fail_precedence() -> None:
+  assert agent.is_verifier_pass("") is True
+  assert agent.is_verifier_pass("**VERDICT: PASS**\nAll checks ok.") is True
+  assert agent.is_verifier_pass("# Audit Report\n\nVERDICT: FAIL\n1. [CRITICAL_HARD_GATE]") is False
+  assert (
+      agent.is_verifier_pass(
+          "## Review\nDid not pass initial check -> **VERDICT: FAIL**\n(Previous note: VERDICT: PASS)"
+      )
+      is False
+  )
+  assert agent.is_verifier_pass("Random prose without verdict") is False
+
+
+def test_prompts_v20_bvh_clearance_rederivation_and_physical_trace_guards() -> None:
+  from harness import prompts
+
+  worker = prompts.WORKER_SYSTEM_TEMPLATE
+  verifier = prompts.VERIFIER_SYSTEM_TEMPLATE
+
+  assert "clash_clearance_many" in worker
+  assert "OUTER solid face" in worker
+  assert "Source-File-to-Register Coverage Table" in worker
+  assert "Re-derive every reported demand" in worker
+  assert "3D/temporal constructability" in worker
+
+  assert "clash_clearance_many" in verifier
+  assert "OUTER solid face" in verifier
+  assert "Source-File-to-Register Coverage Table" in verifier
+  assert "Re-derive every reported demand" in verifier
+  assert "3D/temporal constructability" in verifier
+
+
+
 
